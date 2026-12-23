@@ -5,8 +5,11 @@ const path = require('path');
 const fs = require('fs');
 const vm = require('vm');
 const https = require('https');
+const crypto = require('crypto');
 const cancellation = require('./cancellation');
 const creditService = require('./creditService');
+const emailService = require('./services/emailService');
+const EmailTemplates = require('./services/emailTemplates');
 
 // On Windows, ensure Atlas SRV resolution works across ISP/local DNS
 try {
@@ -22,7 +25,7 @@ let db = null;
 let isConnected = false;
 let lastError = null;
 
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb+srv://nexusadmin:H1iKZL5M93ugrxwn@h-hub.uyc1vpr.mongodb.net/nexus_hub?retryWrites=true&w=majority&appName=H-HUB';
+const MONGODB_URI = process.env.MONGODB_URI || '';
 const DB_NAME = process.env.MONGODB_DB_NAME || 'nexus_hub';
 
 // Defined Schema Tables / Collections
@@ -35,13 +38,54 @@ const TABLE_DEFINITIONS = [
   { name: 'mentors', label: 'Mentors & Advisory', icon: '🧠', sourceKey: 'mentors', description: 'Assigned domain mentors, advisory profiles & advisory hours' },
   { name: 'milestones', label: 'Incubation Milestones', icon: '🎯', sourceKey: 'incubationMilestones', description: 'Sequential startup targets & mentor verification sign-offs' },
   { name: 'leads', label: 'Inbound Leads', icon: '📥', sourceKey: 'leads', description: 'Cohort applicant submissions & newsletter subscriber pipeline' },
-  { name: 'inquiries', label: 'Contact Inquiries', icon: '💬', sourceKey: 'inquiries', description: 'Support tickets & ecosystem contact requests' },
+  { name: 'inquiries', label: 'Contact Inquiries', icon: '💬', sourceKey: 'inquiries', description: 'Ecosystem contact requests' },
+  { name: 'support_tickets', label: 'Support Tickets', icon: '🎫', sourceKey: 'supportTickets', description: 'Startup help & facility support tickets, SLA tracking & status updates' },
   { name: 'cancellations', label: 'Cancellations & Refunds', icon: '🔄', sourceKey: 'cancellations', description: 'Meeting room cancellations, refund quotes & audit ledger' },
+  { name: 'applications', label: 'Incubation Applications', icon: '📝', sourceKey: 'applications', description: 'Startup incubation applications, status tracking & admin review history' },
+  { name: 'users', label: 'Founder & User Accounts', icon: '👤', sourceKey: 'users', description: 'Authenticated founder accounts, hashed credentials & startup memberships' },
+  { name: 'membership_plans', label: 'Membership Plans', icon: '💎', sourceKey: 'membershipPlans', description: 'Incubation membership tiers, meeting room hours, credit units & pricing' },
+  { name: 'subscriptions', label: 'Startup Subscriptions', icon: '📄', sourceKey: 'subscriptions', description: 'Assigned startup plans, billing periods, activation status & history' },
+  { name: 'notifications', label: 'System Notifications', icon: '🔔', sourceKey: 'notifications', description: 'Application, plan, workspace & onboarding notifications ledger' },
+  { name: 'email_logs', label: 'Transactional Email Logs', icon: '✉️', sourceKey: 'emailLogs', description: 'SMTP delivery attempts, provider responses, and retry status' },
   { name: 'activity_logs', label: 'Activity & Audit Log', icon: '📜', sourceKey: 'activityLog', description: 'System audit logs, automated triggers & event history' }
 ];
 
 let lastConnectAttempt = 0;
-const RETRY_BACKOFF_MS = 30000;
+let connectPromise = null;
+let coreIndexesReady = false;
+const RETRY_BACKOFF_MS = (process.env.VERCEL || process.env.NODE_ENV === 'production') ? 5000 : 15000;
+
+function isProductionStrictMode() {
+  const hasRealCluster = Boolean(process.env.MONGODB_URI && !String(process.env.MONGODB_URI).includes('127.0.0.1:27999'));
+  return Boolean((process.env.VERCEL === '1' || process.env.NODE_ENV === 'production') && hasRealCluster && process.env.ALLOW_MEMORY_FALLBACK !== 'true');
+}
+
+async function ensureCoreIndexes(database) {
+  if (!database || coreIndexesReady) return;
+  coreIndexesReady = true;
+  try {
+    await Promise.allSettled([
+      database.collection('startups').createIndex({ id: 1 }, { unique: true }),
+      database.collection('workspaces').createIndex({ id: 1 }, { unique: true }),
+      database.collection('users').createIndex({ id: 1 }, { unique: true }),
+      database.collection('users').createIndex({ email: 1 }),
+      database.collection('applications').createIndex({ id: 1 }, { unique: true }),
+      database.collection('applications').createIndex({ applicantEmail: 1 }),
+      database.collection('support_tickets').createIndex({ id: 1 }, { unique: true }),
+      database.collection('support_tickets').createIndex({ startupId: 1 }),
+      database.collection('notifications').createIndex({ id: 1 }, { unique: true }),
+      database.collection('notifications').createIndex({ startupId: 1, createdAt: -1 }),
+      database.collection('notifications').createIndex({ dedupeKey: 1 }),
+      database.collection('subscriptions').createIndex({ id: 1 }, { unique: true }),
+      database.collection('subscriptions').createIndex({ startupId: 1 }),
+      database.collection('idempotency_keys').createIndex({ key: 1 }, { unique: true }),
+      database.collection('idempotency_keys').createIndex({ createdAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 }),
+      database.collection('email_logs').createIndex({ id: 1 }, { unique: true }),
+      database.collection('email_logs').createIndex({ idempotencyKey: 1 }, { sparse: true }),
+      database.collection('email_logs').createIndex({ createdAt: -1 })
+    ]);
+  } catch (e) {}
+}
 
 async function connectDB() {
   if (!MONGODB_URI || MONGODB_URI.includes('<db_username>')) {
@@ -51,6 +95,7 @@ async function connectDB() {
   }
 
   if (client && isConnected) return db;
+  if (connectPromise) return connectPromise;
 
   // Non-blocking backoff if recent connection failed
   if (!isConnected && (Date.now() - lastConnectAttempt) < RETRY_BACKOFF_MS) {
@@ -59,34 +104,46 @@ async function connectDB() {
 
   lastConnectAttempt = Date.now();
 
-  try {
-    const candidateClient = new MongoClient(MONGODB_URI, {
-      serverApi: {
-        version: ServerApiVersion.v1,
-        strict: false,
-        deprecationErrors: true,
-      },
-      serverSelectionTimeoutMS: 3000,
-      connectTimeoutMS: 3000
-    });
+  connectPromise = (async () => {
+    try {
+      const candidateClient = new MongoClient(MONGODB_URI, {
+        serverApi: {
+          version: ServerApiVersion.v1,
+          strict: false,
+          deprecationErrors: true
+        },
+        maxPoolSize: 10,
+        minPoolSize: 1,
+        maxIdleTimeMS: 60000,
+        serverSelectionTimeoutMS: 4000,
+        connectTimeoutMS: 4000,
+        retryWrites: true,
+        retryReads: true
+      });
 
-    await Promise.race([
-      candidateClient.connect(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('MongoDB connection timeout (3s)')), 3000))
-    ]);
+      await Promise.race([
+        candidateClient.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('MongoDB connection timeout (4s)')), 4000))
+      ]);
 
-    client = candidateClient;
-    db = client.db(DB_NAME);
-    isConnected = true;
-    lastError = null;
-    console.log(`✅ [MongoDB] Connected successfully to database: ${DB_NAME}`);
-    return db;
-  } catch (err) {
-    isConnected = false;
-    lastError = err.message;
-    console.error(`❌ [MongoDB] Connection error:`, err.message);
-    return null;
-  }
+      client = candidateClient;
+      db = client.db(DB_NAME);
+      isConnected = true;
+      lastError = null;
+      ensureCoreIndexes(db);
+      console.log(`✅ [MongoDB] Connected successfully to database: ${DB_NAME}`);
+      return db;
+    } catch (err) {
+      isConnected = false;
+      lastError = err.message;
+      console.error(`❌ [MongoDB] Connection error:`, err.message);
+      return null;
+    } finally {
+      connectPromise = null;
+    }
+  })();
+
+  return connectPromise;
 }
 
 function getStatus() {
@@ -237,7 +294,17 @@ async function getTableRecords(tableName, { page = 1, limit = 25, search = '', s
   if (!database) {
     const seed = loadInitialSeedData();
     const sourceKey = validTable.sourceKey;
-    let items = (seed && seed[sourceKey]) ? JSON.parse(JSON.stringify(seed[sourceKey])) : [];
+    let items = (tableName === 'applications')
+      ? JSON.parse(JSON.stringify(memoryApplications))
+      : (tableName === 'users')
+        ? JSON.parse(JSON.stringify(memoryUsers))
+        : (tableName === 'membership_plans')
+          ? JSON.parse(JSON.stringify(await getMembershipPlansRaw()))
+          : (tableName === 'subscriptions')
+            ? JSON.parse(JSON.stringify(memorySubscriptions))
+            : (tableName === 'notifications')
+              ? JSON.parse(JSON.stringify(memoryNotifications))
+              : ((seed && seed[sourceKey]) ? JSON.parse(JSON.stringify(seed[sourceKey])) : []);
     return {
       ok: true,
       table: validTable,
@@ -1094,6 +1161,19 @@ async function reserveMeetingRoomSlotsAtomic(bookingReq) {
         return hasStartupConcurrentConflict({ ...b, roomId: r.id }, { roomId, startupId, date, startTime, endTime });
       });
       if (otherConflict) {
+        await createNotification({
+          type: 'booking_conflict_rejected',
+          category: 'Bookings',
+          title: 'Booking Request Rejected (Conflict)',
+          message: `Cannot book ${room.name} on ${date} (${startTime}-${endTime}): You already have a concurrent booking in ${r.name}.`,
+          startupId,
+          recipientEmail: bookingReq.email || bookingReq.userEmail || null,
+          targetRole: 'all',
+          resourceId: roomId,
+          targetTab: 'meetingRooms',
+          dedupeKey: `conflict:${startupId}:${roomId}:${date}:${startTime}:concurrent`,
+          dedupeWindowMs: 15 * 60 * 1000
+        }).catch(() => {});
         return {
           ok: false,
           status: 409,
@@ -1111,6 +1191,19 @@ async function reserveMeetingRoomSlotsAtomic(bookingReq) {
 
     if (existingConflict) {
       const alternatives = findBookingAlternatives(rooms, { roomId, date, startTime, endTime, attendees: reqAttendees, startupId });
+      await createNotification({
+        type: 'booking_conflict_rejected',
+        category: 'Bookings',
+        title: 'Booking Conflict Detected',
+        message: `Booking for ${room.name} on ${date} (${startTime}-${endTime}) could not be confirmed because it overlaps with an existing reservation.`,
+        startupId,
+        recipientEmail: bookingReq.email || bookingReq.userEmail || null,
+        targetRole: 'all',
+        resourceId: roomId,
+        targetTab: 'meetingRooms',
+        dedupeKey: `conflict:${startupId}:${roomId}:${date}:${startTime}:slot`,
+        dedupeWindowMs: 15 * 60 * 1000
+      }).catch(() => {});
       return {
         ok: false,
         status: 409,
@@ -1332,6 +1425,84 @@ async function reserveMeetingRoomSlotsAtomic(bookingReq) {
         icon: '📅'
       });
       await saveAppState(appState);
+    }
+
+    await createNotification({
+      type: 'booking_confirmed',
+      category: 'Bookings',
+      title: `Booking Confirmed: ${room.name}`,
+      message: `${newBooking.title || 'Meeting'} scheduled for ${date} (${startTime} – ${endTime}).`,
+      startupId,
+      recipientUserId: bookingReq.userId || null,
+      recipientEmail: (startupRecord && startupRecord.founders && startupRecord.founders.email) || null,
+      targetRole: 'all',
+      resourceId: newBooking.id,
+      targetTab: 'bookings',
+      dedupeKey: `booking_confirmed:${newBooking.id}`,
+      dedupeWindowMs: 24 * 60 * 60 * 1000
+    }).catch(() => {});
+
+    if (syncedInvoice) {
+      await createNotification({
+        type: 'invoice_issued',
+        category: 'Billing',
+        title: `Overage Invoice ${syncedInvoice.id} Issued`,
+        message: `Over-limit booking charge of ₹${Number(syncedInvoice.total || newBooking.cost || 0).toLocaleString('en-IN')} generated for ${room.name}.`,
+        startupId,
+        recipientEmail: (startupRecord && startupRecord.founders && startupRecord.founders.email) || null,
+        targetRole: 'founder',
+        resourceId: syncedInvoice.id,
+        targetTab: 'billingCredits',
+        dedupeKey: `inv_issued:${syncedInvoice.id}`,
+        dedupeWindowMs: 24 * 60 * 60 * 1000
+      }).catch(() => {});
+    }
+
+    await checkLowCreditAndRenewalNotifications({
+      startupId,
+      userRole: bookingReq.userRole || 'startup',
+      userId: bookingReq.userId || null
+    }).catch(() => {});
+
+    const bookingFounderEmail = (startupRecord && startupRecord.founders && startupRecord.founders.email) || null;
+    if (bookingFounderEmail && emailService.isValidEmail(bookingFounderEmail)) {
+      await dispatchTransactionalEmail({
+        to: bookingFounderEmail,
+        templateKey: 'booking_confirmation',
+        template: EmailTemplates.bookingConfirmation({
+          bookingId: newBooking.id,
+          roomName: room.name,
+          date,
+          startTime,
+          endTime,
+          startupName: (startupRecord && startupRecord.name) || newBooking.startupName,
+          title: newBooking.title || 'Meeting',
+          bookingsUrl: `${getPublicBaseUrl()}/app.html`
+        }),
+        idempotencyKey: `booking_confirm:${newBooking.id}`,
+        startupId,
+        resourceId: newBooking.id,
+        respectUserPreference: true,
+        userId: bookingReq.userId || null
+      });
+      if (syncedInvoice) {
+        await dispatchTransactionalEmail({
+          to: bookingFounderEmail,
+          templateKey: 'invoice_issued',
+          template: EmailTemplates.invoiceNotification({
+            variant: 'invoice_issued',
+            invoiceId: syncedInvoice.id,
+            startupName: (startupRecord && startupRecord.name) || newBooking.startupName,
+            amount: syncedInvoice.total || newBooking.cost || 0,
+            status: syncedInvoice.status || 'Issued',
+            dueDate: syncedInvoice.dueDate,
+            billingUrl: `${getPublicBaseUrl()}/app.html`
+          }),
+          idempotencyKey: `inv_email:${syncedInvoice.id}`,
+          startupId,
+          resourceId: syncedInvoice.id
+        });
+      }
     }
 
     return {
@@ -1641,6 +1812,45 @@ async function cancelBooking(arg1, arg2, arg3) {
     const message = quote.isPlanCovered
       ? `Cancelled. ${quote.durationHours}h meeting credit restored.`
       : `Cancelled. ${cancellation.formatPaiseToINR(quote.refundPaise)} will be refunded.`;
+
+    await createNotification({
+      type: 'booking_cancelled',
+      category: 'Bookings',
+      title: `Booking Cancelled: ${room.name}`,
+      message: `${booking.title || booking.id} on ${booking.date} (${booking.startTime}–${booking.endTime}) was cancelled. ${message}`,
+      startupId: booking.startupId,
+      targetRole: 'all',
+      resourceId: booking.id,
+      targetTab: 'bookings',
+      dedupeKey: `booking_cancelled:${booking.id}`,
+      dedupeWindowMs: 24 * 60 * 60 * 1000
+    }).catch(() => {});
+
+    const cancelStartup = (appState && Array.isArray(appState.startups))
+      ? appState.startups.find(s => s.id === booking.startupId)
+      : null;
+    const cancelRecipientEmail = (cancelStartup && cancelStartup.founders && cancelStartup.founders.email) || null;
+    if (cancelRecipientEmail && emailService.isValidEmail(cancelRecipientEmail)) {
+      await dispatchTransactionalEmail({
+        to: cancelRecipientEmail,
+        templateKey: 'booking_cancelled',
+        template: EmailTemplates.bookingUpdate({
+          action: 'cancelled',
+          bookingId: booking.id,
+          roomName: room.name,
+          date: booking.date,
+          startTime: booking.startTime,
+          endTime: booking.endTime,
+          startupName: booking.startupName || (cancelStartup && cancelStartup.name),
+          summaryText: message,
+          bookingsUrl: `${getPublicBaseUrl()}/app.html`
+        }),
+        idempotencyKey: `booking_cancel_email:${booking.id}`,
+        startupId: booking.startupId,
+        resourceId: booking.id,
+        respectUserPreference: true
+      });
+    }
 
     return {
       ok: true,
@@ -2147,6 +2357,45 @@ async function updateMeetingRoomBookingTimeWindowAtomic(updateReq) {
       await saveAppState(appState);
     }
 
+    await createNotification({
+      type: 'booking_rescheduled',
+      category: 'Bookings',
+      title: `Booking Rescheduled: ${targetRoom.name}`,
+      message: `${booking.title || booking.id} moved to ${date} (${startTime} – ${endTime}).`,
+      startupId: booking.startupId,
+      targetRole: 'all',
+      resourceId: booking.id,
+      targetTab: 'bookings',
+      dedupeKey: `booking_resched:${booking.id}:${targetRoomId}:${date}:${startTime}`,
+      dedupeWindowMs: 12 * 60 * 60 * 1000
+    }).catch(() => {});
+
+    const reschedStartup = (appState && Array.isArray(appState.startups))
+      ? appState.startups.find(s => s.id === booking.startupId)
+      : null;
+    const reschedEmail = (reschedStartup && reschedStartup.founders && reschedStartup.founders.email) || null;
+    if (reschedEmail && emailService.isValidEmail(reschedEmail)) {
+      await dispatchTransactionalEmail({
+        to: reschedEmail,
+        templateKey: 'booking_rescheduled',
+        template: EmailTemplates.bookingUpdate({
+          action: 'rescheduled',
+          bookingId: booking.id,
+          roomName: targetRoom.name,
+          date,
+          startTime,
+          endTime,
+          startupName: booking.startupName || (reschedStartup && reschedStartup.name),
+          summaryText: `Reservation moved to ${targetRoom.name} on ${date} (${startTime} – ${endTime}).`,
+          bookingsUrl: `${getPublicBaseUrl()}/app.html`
+        }),
+        idempotencyKey: `booking_resched_email:${booking.id}:${targetRoomId}:${date}:${startTime}`,
+        startupId: booking.startupId,
+        resourceId: booking.id,
+        respectUserPreference: true
+      });
+    }
+
     return {
       ok: true,
       status: 200,
@@ -2485,6 +2734,23 @@ async function getDashboardSummary(requestedMonth) {
   // - startups with unverified documents
   // - incubation periods ending within 30 days
   const pendingApplications = [];
+  try {
+    const rawApps = await getAllApplicationsRaw();
+    (rawApps || []).forEach(appRec => {
+      if (['Submitted', 'Under Review', 'Additional Information Required', 'More Information Required'].includes(appRec.status)) {
+        pendingApplications.push({
+          id: appRec.id,
+          name: (appRec.startup && appRec.startup.name) || 'New Startup Application',
+          founder: (appRec.founder && appRec.founder.fullName) || 'Applicant',
+          sector: (appRec.startup && appRec.startup.industry) || 'Startup',
+          status: appRec.status,
+          type: 'Application',
+          submittedAt: formatDateIST(appRec.submittedAt || appRec.createdAt || ist.date),
+          link: 'onboarding'
+        });
+      }
+    });
+  } catch (e) {}
   (leads || []).forEach(lead => {
     if (lead.status === 'Under Review' || lead.status === 'Applied' || lead.status === 'New') {
       pendingApplications.push({
@@ -3093,6 +3359,43 @@ async function generateInvoicesBatchAtomic({ billingPeriod = 'November 2026', pr
         }
       } catch (err) {
         console.warn('⚠️ [MongoDB] Invoice batch insert warning:', err.message);
+      }
+    }
+
+    const candidateByStartupId = new Map(candidates.map(c => [c.startup.id, c.startup]));
+    for (const inv of created) {
+      const targetStartup = candidateByStartupId.get(inv.startupId);
+      const recipientEmail = (targetStartup && targetStartup.founders && targetStartup.founders.email) || null;
+      await createNotification({
+        type: 'invoice_issued',
+        category: 'Billing',
+        title: `New Invoice ${inv.id} Issued`,
+        message: `${periodClean} billing statement for ₹${Number(inv.total || 0).toLocaleString('en-IN')} is ready (due ${inv.dueDate}).`,
+        startupId: inv.startupId,
+        recipientEmail,
+        targetRole: 'founder',
+        resourceId: inv.id,
+        targetTab: 'billingCredits',
+        dedupeKey: `inv_issued:${inv.id}`,
+        dedupeWindowMs: 24 * 60 * 60 * 1000
+      }).catch(() => {});
+      if (recipientEmail && emailService.isValidEmail(recipientEmail)) {
+        await dispatchTransactionalEmail({
+          to: recipientEmail,
+          templateKey: 'invoice_issued',
+          template: EmailTemplates.invoiceNotification({
+            variant: 'invoice_issued',
+            invoiceId: inv.id,
+            startupName: inv.startupName,
+            amount: inv.total,
+            status: inv.status,
+            dueDate: inv.dueDate,
+            billingUrl: `${getPublicBaseUrl()}/app.html`
+          }),
+          idempotencyKey: `inv_email:${inv.id}`,
+          startupId: inv.startupId,
+          resourceId: inv.id
+        });
       }
     }
 
@@ -4653,10 +4956,4192 @@ async function syncExternalCalendarEvent(syncReq = {}) {
   }
 }
 
+let memoryApplications = [];
+let memoryUsers = [];
+let memoryMembershipPlans = [];
+let memorySubscriptions = [];
+let memoryNotifications = [];
+let memorySupportTickets = [];
+
+const APPLICATION_STATUSES = [
+  'Draft',
+  'Submitted',
+  'Under Review',
+  'Additional Information Required',
+  'Approved',
+  'Rejected'
+];
+
+function isAdditionalInfoStatus(status) {
+  const s = String(status || '').trim();
+  return s === 'Additional Information Required' || s === 'More Information Required';
+}
+
+function sanitizeText(val, maxLen = 500) {
+  return String(val == null ? '' : val)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/[<>]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function hashSha256(val) {
+  return crypto.createHash('sha256').update(String(val || '')).digest('hex');
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password || ''), salt, 64).toString('hex');
+  return { passwordHash: derived, passwordSalt: salt };
+}
+
+function verifyPassword(password, storedHash, storedSalt) {
+  if (!password || !storedHash || !storedSalt) return false;
+  try {
+    const derived = crypto.scryptSync(String(password), String(storedSalt), 64);
+    const storedBuf = Buffer.from(String(storedHash), 'hex');
+    if (derived.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, storedBuf);
+  } catch (e) {
+    return false;
+  }
+}
+
+function sanitizeApplicationForClient(app) {
+  if (!app || typeof app !== 'object') return app;
+  const copy = { ...app };
+  delete copy.accessTokenHash;
+  delete copy.setupTokenHash;
+  delete copy.trackCodeHash;
+  delete copy.trackCodeExpiresAt;
+  delete copy.accountPasswordHash;
+  delete copy.accountPasswordSalt;
+  delete copy.idempotencyKey;
+  delete copy._id;
+  copy.hasPreconfiguredPassword = Boolean(app.accountPasswordHash);
+  if (copy.status === 'Approved') {
+    copy.onboardingStatus = (copy.setupUsed && copy.activatedStartupId)
+      ? 'Onboarding Completed'
+      : 'Onboarding In Progress';
+  } else {
+    copy.onboardingStatus = 'Not Started';
+  }
+  return copy;
+}
+
+function sanitizeUserForClient(user) {
+  if (!user || typeof user !== 'object') return null;
+  const copy = { ...user };
+  delete copy.passwordHash;
+  delete copy.passwordSalt;
+  delete copy._id;
+  return copy;
+}
+
+async function getAllUsersRaw() {
+  const database = await connectDB();
+  if (!database) return memoryUsers.slice();
+  const docs = await database.collection('users').find({}).toArray();
+  memoryUsers = docs;
+  return docs;
+}
+
+async function upsertUserDoc(userDoc) {
+  const copy = { ...userDoc };
+  delete copy._id;
+  const idx = memoryUsers.findIndex(u => u.id === copy.id);
+  if (idx !== -1) memoryUsers[idx] = copy;
+  else memoryUsers.push(copy);
+
+  const database = await connectDB();
+  if (database) {
+    await database.collection('users').updateOne({ id: copy.id }, { $set: copy }, { upsert: true });
+  }
+  return copy;
+}
+
+function isAuthorizedApplicationReviewer(role) {
+  const r = String(role || '').trim().toLowerCase();
+  return r === 'super_admin' || r === 'admin' || r === 'incubator_admin';
+}
+
+function normalizeStartupKey(name) {
+  return sanitizeText(name, 140).toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeEmail(email) {
+  return sanitizeText(email, 160).toLowerCase();
+}
+
+function normalizePhone10(phone) {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return digits;
+}
+
+function isValidIndianMobile10(digits) {
+  const clean = String(digits || '').trim();
+  return /^[6-9]\d{9}$/.test(clean) && !/^(\d)\1{9}$/.test(clean);
+}
+
+function buildStartupFromApplication(app, nextId, reviewerName, { founderUserId = null, allocatedSeats = [], explicitPlan = null, explicitMeetingHours = 0, activated = true } = {}) {
+  const today = new Date().toISOString().split('T')[0];
+  const industry = (app.startup.industry === 'Other' && app.startup.otherIndustry)
+    ? app.startup.otherIndustry.trim()
+    : (app.startup.industry || 'Others');
+  const stageMap = {
+    'Idea': 'Ideation',
+    'Idea / Concept': 'Ideation',
+    'MVP': 'MVP',
+    'MVP / Prototype': 'MVP',
+    'Early Revenue': 'Early Traction',
+    'Early Traction / Pilot': 'Early Traction',
+    'Growth': 'Growth',
+    'Revenue Generating': 'Growth',
+    'Scaling / Growth': 'Scale-Up'
+  };
+  const ws = (app.requirements && app.requirements.workspaceType) || 'No Workspace Needed';
+  const seats = (ws === 'No Workspace Needed' || ws === 'Virtual / Hybrid Cohort Only')
+    ? 0
+    : (Number(app.requirements && app.requirements.seatsNeeded) || Number(app.requirements && app.requirements.teamSize) || 1);
+  const supportList = Array.isArray(app.requirements && app.requirements.supportAreas) && app.requirements.supportAreas.length > 0
+    ? app.requirements.supportAreas.join(', ')
+    : (Array.isArray(app.requirements && app.requirements.mentorshipAreas) ? app.requirements.mentorshipAreas.join(', ') : '');
+  const city = (app.founder && app.founder.city) || (app.startup && app.startup.city) || 'Bengaluru';
+  const state = (app.founder && app.founder.state) || (app.startup && app.startup.state) || 'Karnataka';
+  const hq = state ? `${city}, ${state}` : city;
+  const regStatus = (app.startup && app.startup.registrationStatus) || 'Unregistered / Pre-incorporation';
+  const regNum = (app.startup && app.startup.registrationNumber) || (regStatus === 'Unregistered / Pre-incorporation' ? 'Pre-Incorporation' : 'Pending Verification');
+
+  return {
+    id: nextId,
+    slug: normalizeStartupKey(app.startup.name).replace(/[^a-z0-9]+/g, '-'),
+    applicationId: app.id,
+    centerId: 'NEXUS-BLR-01',
+    founderUserId,
+    logoEmoji: '🚀',
+    name: app.startup.name,
+    category: industry,
+    sector: industry,
+    website: app.startup.website || '',
+    description: app.startup.description || '',
+    pitchSummary: app.startup.description || '',
+    headquarters: hq,
+    city,
+    state,
+    foundedYear: app.startup.foundedYear || null,
+    registrationStatus: regStatus,
+    registrationNumber: regNum,
+    stage: stageMap[app.startup.businessStage] || app.startup.businessStage || 'Ideation',
+    status: activated ? 'Approved' : 'Pending Setup',
+    membershipStatus: activated ? 'Active' : 'Pending',
+    subscriptionStatus: explicitPlan ? 'Active' : 'Pending Plan Selection',
+    subscriptionPlan: explicitPlan || 'Standard Cohort Member',
+    accountSetupCompleted: Boolean(activated),
+    founderCount: Number(app.requirements && app.requirements.founderCount) || 1,
+    teamSize: Number(app.requirements && app.requirements.teamSize) || Number(app.startup && app.startup.teamSize) || 1,
+    numberOfEmployees: Math.max(1, Number(app.requirements && app.requirements.teamSize) || Number(app.startup && app.startup.teamSize) || seats || 1),
+    spacePreference: ws,
+    requestedSeats: seats,
+    interestedInMentorship: (app.requirements && app.requirements.interestedInMentorship) || 'yes',
+    mentorshipNeeds: (app.requirements && app.requirements.mentorshipNeeds) || '',
+    fundingNetworkingSupport: (app.requirements && app.requirements.fundingNetworkingSupport) || '',
+    mentorshipFocus: supportList,
+    supportAreas: (app.requirements && app.requirements.supportAreas) || [],
+    reasonForJoining: (app.requirements && app.requirements.reasonForJoining) || '',
+    founders: {
+      name: (app.founder && app.founder.fullName) || 'Founder',
+      email: (app.founder && app.founder.email) || '',
+      phone: (app.founder && app.founder.phone) || '',
+      mobile: (app.founder && app.founder.phone) || '',
+      city,
+      state,
+      linkedIn: (app.founder && app.founder.linkedIn) || '',
+      role: 'Founder & CEO',
+      bio: (app.requirements && app.requirements.reasonForJoining) || 'Incubated Venture Founder'
+    },
+    allocatedSeats: Array.isArray(allocatedSeats) ? allocatedSeats : [],
+    permissions: [
+      'book_meeting_room',
+      'view_my_bookings',
+      'view_my_workspace',
+      'invite_visitors',
+      'manage_members',
+      'view_my_invoices',
+      'analytics.view_startup'
+    ],
+    joiningDate: today,
+    moveInDate: today,
+    incubationPeriod: '12 Months',
+    cohort: 'Cohort 2026-B',
+    verification: {
+      verified: Boolean(activated),
+      verifiedAt: activated ? new Date().toISOString() : null,
+      verifiedBy: activated ? (reviewerName || 'Incubation Admin') : null,
+      notes: activated
+        ? `Approved by ${reviewerName || 'Incubation Admin'} and founder account setup completed.`
+        : `Application ${app.id} approved by ${reviewerName || 'Incubation Admin'}. Awaiting founder identity verification & account setup.`
+    },
+    approval: {
+      approved: true,
+      approvedAt: today,
+      approvedBy: reviewerName || 'Incubation Admin',
+      committeeRemarks: (app.reviewer && app.reviewer.notes) || `Approved application ${app.id}`
+    },
+    // Never grant free meeting hours or credits without an explicit applicable plan
+    includedMeetingHours: Number(explicitMeetingHours) || 0,
+    usedMeetingHours: 0,
+    createdAt: new Date().toISOString()
+  };
+}
+
+async function getAllApplicationsRaw() {
+  const database = await connectDB();
+  if (!database) {
+    return memoryApplications.slice();
+  }
+  const col = database.collection('applications');
+  const docs = await col.find({}).sort({ updatedAt: -1, createdAt: -1 }).toArray();
+  memoryApplications = docs;
+  return docs;
+}
+
+async function upsertApplicationDoc(doc) {
+  const copy = { ...doc };
+  delete copy._id;
+  const idx = memoryApplications.findIndex(a => a.id === copy.id);
+  if (idx !== -1) memoryApplications[idx] = copy;
+  else memoryApplications.unshift(copy);
+
+  const database = await connectDB();
+  if (database) {
+    const col = database.collection('applications');
+    await col.updateOne({ id: copy.id }, { $set: copy }, { upsert: true });
+  }
+  return copy;
+}
+
+function extractApplicationPayload(body = {}, authContext = null) {
+  const founder = body.founder || {};
+  const startup = body.startup || {};
+  const requirements = body.requirements || {};
+
+  const fullName = sanitizeText(founder.fullName || body.founderName || '', 120);
+  const email = normalizeEmail(founder.email || body.founderEmail || (authContext && authContext.email) || '');
+  const phone = normalizePhone10(founder.phone || body.founderPhone || (authContext && authContext.phone) || '');
+  let indiaLoc = null;
+  try { indiaLoc = require('./js/indiaLocations'); } catch (e) {}
+  const rawCity = sanitizeText(founder.city || startup.city || body.city || '', 80);
+  const rawState = sanitizeText(founder.state || startup.state || body.state || '', 80);
+  const state = indiaLoc ? indiaLoc.resolveStateName(rawState) : rawState;
+  const city = indiaLoc ? indiaLoc.resolveCityForState(state, rawCity) : rawCity;
+  const linkedIn = sanitizeText(founder.linkedIn || body.founderLinkedIn || '', 240);
+
+  const startupName = sanitizeText(startup.name || body.startupName || body.name || '', 140);
+  const industry = sanitizeText(startup.industry || body.industry || '', 100);
+  const otherIndustry = sanitizeText(startup.otherIndustry || body.otherIndustry || '', 100);
+  const description = sanitizeText(startup.description || body.description || '', 1200);
+  const businessStage = sanitizeText(startup.businessStage || body.businessStage || '', 80);
+  const website = sanitizeText(startup.website || body.website || '', 240);
+  const rawFoundedYear = startup.foundedYear !== undefined ? startup.foundedYear : body.foundedYear;
+  const foundedYear = (rawFoundedYear !== '' && rawFoundedYear !== null && rawFoundedYear !== undefined) ? Number(rawFoundedYear) : null;
+  const registrationStatus = sanitizeText(startup.registrationStatus || body.registrationStatus || '', 80);
+  const registrationNumber = sanitizeText(startup.registrationNumber || body.registrationNumber || '', 80);
+
+  const founderCount = Number(requirements.founderCount || startup.founderCount || body.founderCount || 0);
+  const teamSize = Number(requirements.teamSize || startup.teamSize || body.teamSize || 0);
+  const workspaceType = sanitizeText(requirements.workspaceType || body.workspaceType || '', 80);
+  const noSpaceNeeded = workspaceType === 'No Workspace Needed' || workspaceType === 'Virtual / Hybrid Cohort Only';
+  const rawSeats = requirements.seatsNeeded !== undefined ? requirements.seatsNeeded : (body.seatsNeeded !== undefined ? body.seatsNeeded : (noSpaceNeeded ? 0 : teamSize));
+  const seatsNeeded = noSpaceNeeded ? 0 : Number(rawSeats || 0);
+  const interestedInMentorship = sanitizeText(requirements.interestedInMentorship || body.interestedInMentorship || 'yes', 10).toLowerCase() === 'no' ? 'no' : 'yes';
+  const rawSupport = requirements.supportAreas || body.supportAreas || requirements.mentorshipAreas || body.mentorshipAreas;
+  const supportAreas = Array.isArray(rawSupport)
+    ? rawSupport.map(v => sanitizeText(v, 80)).filter(Boolean)
+    : [];
+  const mentorshipNotes = sanitizeText(requirements.mentorshipNeeds || requirements.mentorshipNotes || body.mentorshipNeeds || body.mentorshipNotes || '', 400);
+  const fundingNetworkingSupport = sanitizeText(requirements.fundingNetworkingSupport || body.fundingNetworkingSupport || '', 400);
+  const reasonForJoining = sanitizeText(requirements.reasonForJoining || body.reasonForJoining || '', 1000);
+
+  const honeypot = sanitizeText(body._hp_website || body.honeypot || '', 100);
+  const idempotencyKey = sanitizeText(body.idempotencyKey || '', 120);
+  const accountPassword = String(body.password || body.founderPassword || '');
+  const accountConfirmPassword = body.confirmPassword !== undefined
+    ? String(body.confirmPassword)
+    : (body.founderConfirmPassword !== undefined ? String(body.founderConfirmPassword) : '');
+
+  return {
+    id: sanitizeText(body.id || '', 40),
+    honeypot,
+    idempotencyKey,
+    accountPassword,
+    accountConfirmPassword,
+    founder: { fullName, email, phone, city, state, linkedIn },
+    startup: {
+      name: startupName,
+      normalizedName: normalizeStartupKey(startupName),
+      industry,
+      otherIndustry,
+      description,
+      businessStage,
+      teamSize,
+      city,
+      state,
+      website,
+      foundedYear,
+      registrationStatus,
+      registrationNumber
+    },
+    requirements: {
+      founderCount,
+      teamSize,
+      workspaceType,
+      seatsNeeded,
+      interestedInMentorship,
+      supportAreas,
+      mentorshipAreas: supportAreas,
+      mentorshipNeeds: mentorshipNotes,
+      mentorshipNotes,
+      fundingNetworkingSupport,
+      reasonForJoining
+    },
+    consentAccepted: Boolean(body.consentAccepted)
+  };
+}
+
+function validateApplicationInput(parsed) {
+  const errors = {};
+  const currentYear = new Date().getFullYear();
+
+  if (!parsed.founder.fullName || parsed.founder.fullName.length < 2 || !/[a-zA-Z]{2,}/.test(parsed.founder.fullName)) {
+    errors.founderName = 'Full name is required (at least 2 letters).';
+  }
+  if (!parsed.founder.email || !/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(parsed.founder.email)) {
+    errors.founderEmail = 'Please provide a valid email address (e.g. founder@startup.io).';
+  }
+  if (!parsed.founder.phone || !isValidIndianMobile10(parsed.founder.phone)) {
+    errors.founderPhone = 'Please enter a valid 10-digit mobile number starting with 6–9.';
+  }
+  let indiaLoc = null;
+  try { indiaLoc = require('./js/indiaLocations'); } catch (e) {}
+  if (indiaLoc) {
+    const locMatch = indiaLoc.validateStateCityMatch(parsed.founder.state, parsed.founder.city);
+    if (!parsed.founder.state || !indiaLoc.getCitiesForState(parsed.founder.state).length) {
+      errors.state = 'Please select a valid State.';
+    }
+    if (!parsed.founder.city || parsed.founder.city.length < 2 || !/[a-zA-Z]{2,}/.test(parsed.founder.city)) {
+      errors.city = 'Please select a valid city.';
+    } else if (!locMatch.valid && !errors.state) {
+      errors.city = locMatch.error;
+    }
+  } else {
+    if (!parsed.founder.city || parsed.founder.city.length < 2 || !/[a-zA-Z]{2,}/.test(parsed.founder.city)) {
+      errors.city = 'Valid city name is required.';
+    }
+    if (!parsed.founder.state || parsed.founder.state.length < 2 || !/[a-zA-Z]{2,}/.test(parsed.founder.state)) {
+      errors.state = 'Valid state name is required.';
+    }
+  }
+  if (parsed.founder.linkedIn && !/^https?:\/\/([a-z0-9-]+\.)*linkedin\.com\/.+$/i.test(parsed.founder.linkedIn)) {
+    errors.founderLinkedIn = 'Enter a valid LinkedIn URL (e.g. https://www.linkedin.com/in/username) or leave blank.';
+  }
+  if (!parsed.accountPassword || parsed.accountPassword.length < 10 || parsed.accountPassword.length > 16) {
+    errors.founderPassword = 'Account password is required (10 to 16 characters).';
+  }
+  if (!parsed.accountConfirmPassword) {
+    errors.founderConfirmPassword = 'Please confirm your password.';
+  } else if (parsed.accountPassword !== parsed.accountConfirmPassword) {
+    errors.founderConfirmPassword = 'Password and confirm password must match.';
+  }
+
+  if (!parsed.startup.name || parsed.startup.name.length < 2 || !/[a-zA-Z0-9]{2,}/.test(parsed.startup.name)) {
+    errors.startupName = 'Startup name is required (at least 2 characters).';
+  }
+  if (!parsed.startup.industry) {
+    errors.industry = 'Please select an industry / sector.';
+  } else if (parsed.startup.industry === 'Other' && (!parsed.startup.otherIndustry || parsed.startup.otherIndustry.length < 2)) {
+    errors.otherIndustry = 'Please specify your industry (at least 2 characters).';
+  }
+  if (!parsed.startup.description || parsed.startup.description.length < 15) {
+    errors.description = 'Please provide a startup description (at least 15 characters).';
+  }
+  if (!parsed.startup.businessStage) {
+    errors.businessStage = 'Please select your business stage.';
+  }
+  if (parsed.startup.foundedYear !== null && (!Number.isInteger(parsed.startup.foundedYear) || parsed.startup.foundedYear < 1950 || parsed.startup.foundedYear > currentYear + 1)) {
+    errors.foundedYear = `Enter a valid 4-digit founded year (1950-${currentYear + 1}).`;
+  }
+  if (parsed.startup.website && !/^https?:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:\/.*)?$/i.test(parsed.startup.website)) {
+    errors.website = 'Enter a valid website URL starting with http:// or https:// (or leave blank).';
+  }
+  // Never require registration number for Idea-stage startups
+  if (!parsed.startup.registrationStatus) {
+    errors.registrationStatus = 'Select your company registration status.';
+  }
+
+  if (!Number.isInteger(parsed.requirements.founderCount) || parsed.requirements.founderCount < 1 || parsed.requirements.founderCount > 50) {
+    errors.founderCount = 'Number of founders must be a whole number between 1 and 50.';
+  }
+  if (!Number.isInteger(parsed.requirements.teamSize) || parsed.requirements.teamSize < 1 || parsed.requirements.teamSize > 500) {
+    errors.teamSize = 'Current team size must be a whole number between 1 and 500.';
+  } else if (Number.isInteger(parsed.requirements.founderCount) && parsed.requirements.teamSize < parsed.requirements.founderCount) {
+    errors.teamSize = 'Current team size cannot be smaller than the number of founders.';
+  }
+  if (!parsed.requirements.workspaceType) {
+    errors.workspaceType = 'Please select your workspace requirement.';
+  } else if (parsed.requirements.workspaceType !== 'No Workspace Needed' && parsed.requirements.workspaceType !== 'Virtual / Hybrid Cohort Only' && (!Number.isInteger(parsed.requirements.seatsNeeded) || parsed.requirements.seatsNeeded < 1 || parsed.requirements.seatsNeeded > 100)) {
+    errors.seatsNeeded = 'Specify required seats as a whole number between 1 and 100.';
+  }
+  if (!parsed.requirements.reasonForJoining || parsed.requirements.reasonForJoining.length < 10) {
+    errors.reasonForJoining = 'Please explain why your startup wants to join NEXUS HUB (at least 10 characters).';
+  }
+
+  if (!parsed.consentAccepted) {
+    errors.consentAccepted = 'You must accept the privacy notice and application terms before submitting.';
+  }
+
+  return errors;
+}
+
+async function findDuplicateStartupOrApplication(normalizedStartupName, excludeAppId = '') {
+  if (!normalizedStartupName) return null;
+  const existingApps = await getAllApplicationsRaw();
+  const activeApp = existingApps.find(a =>
+    a.id !== excludeAppId &&
+    a.status !== 'Draft' &&
+    a.status !== 'Rejected' &&
+    normalizeStartupKey(a.startup && a.startup.name) === normalizedStartupName
+  );
+  if (activeApp) {
+    return {
+      source: 'application',
+      id: activeApp.id,
+      status: activeApp.status,
+      name: activeApp.startup && activeApp.startup.name
+    };
+  }
+
+  const database = await connectDB();
+  let startupsList = [];
+  if (database) {
+    startupsList = await database.collection('startups').find({}).toArray();
+  }
+  const appState = await getAppState();
+  const stateStartups = (appState && Array.isArray(appState.startups)) ? appState.startups : [];
+  const combined = [...startupsList, ...stateStartups];
+
+  const dupStartup = combined.find(s => normalizeStartupKey(s.name) === normalizedStartupName);
+  if (dupStartup) {
+    return {
+      source: 'startup',
+      id: dupStartup.id,
+      status: dupStartup.status,
+      name: dupStartup.name
+    };
+  }
+  return null;
+}
+
+function generateApplicationRefId(existingApps = []) {
+  const year = new Date().getFullYear();
+  let maxSeq = 1000;
+  existingApps.forEach(a => {
+    const m = String(a.id || '').match(/APP-\d{4}-(\d+)/i);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (!isNaN(n) && n > maxSeq) maxSeq = n;
+    }
+  });
+  return `APP-${year}-${maxSeq + 1}`;
+}
+
+async function saveApplicationDraft(body, authContext = null) {
+  const parsed = extractApplicationPayload(body, authContext);
+  if (parsed.honeypot) {
+    return { ok: false, status: 400, error: 'Invalid request.' };
+  }
+  if (!parsed.founder.fullName && !parsed.startup.name && !parsed.founder.email) {
+    return { ok: false, status: 400, error: 'Enter at least founder name, email, or startup name to save a draft.' };
+  }
+
+  const existingApps = await getAllApplicationsRaw();
+  const existing = parsed.id ? existingApps.find(a => a.id === parsed.id) : null;
+  if (existing && existing.status !== 'Draft') {
+    return { ok: false, status: 400, error: `Application ${existing.id} is already ${existing.status} and cannot be overwritten as a draft.` };
+  }
+
+  const now = new Date().toISOString();
+  const appId = existing ? existing.id : generateApplicationRefId(existingApps);
+  const rawAccessToken = existing ? null : crypto.randomBytes(24).toString('hex');
+  const accessTokenHash = existing && existing.accessTokenHash
+    ? existing.accessTokenHash
+    : (rawAccessToken ? hashSha256(rawAccessToken) : hashSha256(crypto.randomBytes(24).toString('hex')));
+
+  const draftDoc = {
+    ...(existing || {}),
+    id: appId,
+    founderUserRef: (authContext && (authContext.userId || authContext.startupId)) ? authContext : (existing ? existing.founderUserRef : null),
+    applicantEmail: parsed.founder.email,
+    applicantPhone: parsed.founder.phone,
+    founder: parsed.founder,
+    startup: parsed.startup,
+    requirements: parsed.requirements,
+    consentAccepted: parsed.consentAccepted,
+    status: 'Draft',
+    activatedStartupId: null,
+    accessTokenHash,
+    reviewer: existing ? existing.reviewer : null,
+    reviewHistory: (existing && Array.isArray(existing.reviewHistory)) ? existing.reviewHistory : [
+      { status: 'Draft', action: 'draft_saved', by: parsed.founder.fullName || 'Applicant', role: authContext ? authContext.role : 'applicant', notes: 'Application draft saved.', timestamp: now }
+    ],
+    createdAt: existing ? existing.createdAt : now,
+    updatedAt: now
+  };
+
+  const saved = await upsertApplicationDoc(draftDoc);
+  return {
+    ok: true,
+    status: 200,
+    application: sanitizeApplicationForClient(saved),
+    ...(rawAccessToken ? { accessToken: rawAccessToken } : {})
+  };
+}
+
+async function submitStartupApplication(body, authContext = null) {
+  const parsed = extractApplicationPayload(body, authContext);
+  if (parsed.honeypot) {
+    return { ok: false, status: 400, error: 'Invalid submission detected.' };
+  }
+
+  const existingApps = await getAllApplicationsRaw();
+  if (parsed.idempotencyKey) {
+    const replay = existingApps.find(a => a.idempotencyKey && a.idempotencyKey === parsed.idempotencyKey && a.status !== 'Draft');
+    if (replay) {
+      return {
+        ok: true,
+        status: 200,
+        idempotentReplay: true,
+        application: sanitizeApplicationForClient(replay),
+        message: 'Your application to join NEXUS HUB has been submitted successfully!'
+      };
+    }
+  }
+
+  const errors = validateApplicationInput(parsed);
+  if (Object.keys(errors).length > 0) {
+    return { ok: false, status: 400, error: 'Please complete all required application fields correctly.', fieldErrors: errors };
+  }
+
+  const dup = await findDuplicateStartupOrApplication(parsed.startup.normalizedName, parsed.id);
+  if (dup) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DUPLICATE_STARTUP',
+      error: dup.source === 'startup'
+        ? `A startup named "${dup.name}" (${dup.id}) is already registered in NEXUS HUB.`
+        : `An active application (${dup.id} • Status: ${dup.status}) already exists for "${dup.name}". Track its status instead.`
+    };
+  }
+
+  const existing = parsed.id ? existingApps.find(a => a.id === parsed.id) : null;
+  if (existing && existing.status !== 'Draft') {
+    return { ok: false, status: 409, error: `Application ${existing.id} was already submitted (Status: ${existing.status}).` };
+  }
+
+  const now = new Date().toISOString();
+  const appId = existing ? existing.id : generateApplicationRefId(existingApps);
+  const rawAccessToken = crypto.randomBytes(24).toString('hex');
+  const accessTokenHash = hashSha256(rawAccessToken);
+  const preconfiguredCreds = parsed.accountPassword ? hashPassword(parsed.accountPassword) : null;
+
+  const history = (existing && Array.isArray(existing.reviewHistory)) ? existing.reviewHistory.slice() : [];
+  history.push({
+    status: 'Submitted',
+    action: 'submitted',
+    by: parsed.founder.fullName,
+    role: authContext ? authContext.role : 'applicant',
+    notes: `Application submitted for ${parsed.startup.name}. Pending Incubation Committee review.`,
+    timestamp: now
+  });
+
+  // Never trust status from frontend — always enter as Submitted with zero active membership
+  const appDoc = {
+    ...(existing || {}),
+    id: appId,
+    founderUserRef: (authContext && (authContext.userId || authContext.startupId || authContext.email)) ? authContext : (existing ? existing.founderUserRef : null),
+    applicantEmail: parsed.founder.email,
+    applicantPhone: parsed.founder.phone,
+    founder: parsed.founder,
+    startup: parsed.startup,
+    requirements: parsed.requirements,
+    consentAccepted: true,
+    consentTimestamp: now,
+    status: 'Submitted',
+    activatedStartupId: null,
+    setupStatus: 'Not Started',
+    setupUsed: false,
+    idempotencyKey: parsed.idempotencyKey || null,
+    accessTokenHash,
+    ...(preconfiguredCreds ? { accountPasswordHash: preconfiguredCreds.passwordHash, accountPasswordSalt: preconfiguredCreds.passwordSalt } : {}),
+    reviewer: null,
+    reviewHistory: history,
+    createdAt: existing ? existing.createdAt : now,
+    submittedAt: now,
+    updatedAt: now
+  };
+
+  const saved = await upsertApplicationDoc(appDoc);
+  const trackingUrl = `${getPublicBaseUrl()}/startup/status?ref=${encodeURIComponent(saved.id)}&token=${encodeURIComponent(rawAccessToken)}`;
+  const adminReviewUrl = `${getPublicBaseUrl()}/app.html?login=admin`;
+
+  const founderEmailResult = await dispatchTransactionalEmail({
+    to: saved.applicantEmail,
+    templateKey: 'application_confirmation',
+    template: EmailTemplates.applicationConfirmation({
+      applicationId: saved.id,
+      startupName: parsed.startup.name,
+      founderName: parsed.founder.fullName,
+      trackingUrl,
+      submittedAt: saved.submittedAt
+    }),
+    idempotencyKey: `app_confirm:${saved.id}`,
+    resourceId: saved.id,
+    meta: { role: 'founder', applicationId: saved.id }
+  });
+
+  const adminEmailResult = await dispatchTransactionalEmail({
+    to: getConfiguredAdminAlertEmail(),
+    templateKey: 'application_admin_alert',
+    template: EmailTemplates.applicationAdminAlert({
+      applicationId: saved.id,
+      startupName: parsed.startup.name,
+      founderName: parsed.founder.fullName,
+      founderEmail: saved.applicantEmail,
+      industry: parsed.startup.industry || parsed.startup.sector,
+      city: parsed.founder.city,
+      state: parsed.founder.state,
+      reviewUrl: adminReviewUrl
+    }),
+    idempotencyKey: `app_admin_alert:${saved.id}`,
+    resourceId: saved.id,
+    meta: { role: 'admin', applicationId: saved.id }
+  });
+
+  saved.emailDelivery = {
+    founder: founderEmailResult,
+    admin: adminEmailResult
+  };
+  await upsertApplicationDoc(saved).catch(() => {});
+
+  await createNotification({
+    type: 'application_submitted',
+    title: 'Startup Application Received',
+    message: `${parsed.startup.name} (${saved.id}) submitted by ${parsed.founder.fullName}. Pending review.`,
+    applicationId: saved.id,
+    recipientEmail: saved.applicantEmail,
+    targetRole: 'admin'
+  });
+  await createNotification({
+    type: 'application_submitted',
+    title: 'Application Submitted Successfully',
+    message: `Your application for ${parsed.startup.name} (${saved.id}) has been received and entered Submitted state.`,
+    applicationId: saved.id,
+    recipientEmail: saved.applicantEmail,
+    targetRole: 'applicant'
+  });
+  return {
+    ok: true,
+    status: 201,
+    application: sanitizeApplicationForClient(saved),
+    accessToken: rawAccessToken,
+    emailDelivery: saved.emailDelivery,
+    message: 'Your application to join NEXUS HUB has been submitted successfully!'
+  };
+}
+
+function applicantMatchesRecord(app, { email = '', phone = '', code = '', token = '', authContext = null } = {}) {
+  if (!app) return false;
+  if (authContext && isAuthorizedApplicationReviewer(authContext.role)) return true;
+
+  // 1. Cryptographic per-application tracking token
+  if (token && app.accessTokenHash && hashSha256(token) === app.accessTokenHash) {
+    return true;
+  }
+
+  const appEmail = normalizeEmail(app.applicantEmail || (app.founder && app.founder.email));
+  const appPhone = normalizePhone10(app.applicantPhone || (app.founder && app.founder.phone));
+  const cleanEmail = normalizeEmail(email);
+  const cleanPhone = normalizePhone10(phone);
+
+  // 2. Expiring email verification code (email + 6-digit OTP)
+  if (cleanEmail && code && appEmail && cleanEmail === appEmail && app.trackCodeHash && app.trackCodeExpiresAt) {
+    if (new Date(app.trackCodeExpiresAt).getTime() > Date.now() && hashSha256(String(code).trim()) === app.trackCodeHash) {
+      return true;
+    }
+  }
+
+  // 3. Authenticated user account reference match (never allow ref+email+phone without OTP or cryptographic token)
+  if (authContext && (authContext.userId || authContext.startupId)) {
+    const refMatch = (authContext.userId && app.founderUserRef && app.founderUserRef.userId === authContext.userId) ||
+      (authContext.startupId && app.founderUserRef && app.founderUserRef.startupId === authContext.startupId);
+    if (refMatch) return true;
+  }
+
+  return false;
+}
+
+async function requestTrackingVerificationCode({ ref, email }) {
+  const targetRef = sanitizeText(ref, 40).toUpperCase();
+  const cleanEmail = normalizeEmail(email);
+  if (!targetRef || !cleanEmail) {
+    return { ok: false, status: 400, error: 'Application reference and registered email address are required.' };
+  }
+  const allApps = await getAllApplicationsRaw();
+  const app = allApps.find(a => String(a.id || '').toUpperCase() === targetRef);
+  const appEmail = app ? normalizeEmail(app.applicantEmail || (app.founder && app.founder.email)) : '';
+  if (!app || !appEmail || appEmail !== cleanEmail) {
+    return { ok: false, status: 403, error: 'Verification failed: Reference ID and email address do not match.' };
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  app.trackCodeHash = hashSha256(code);
+  app.trackCodeExpiresAt = expiresAt;
+  app.updatedAt = new Date().toISOString();
+  await upsertApplicationDoc(app);
+
+  const hasMailTransport = hasConfiguredEmailProvider();
+  let emailDelivery = null;
+  if (hasMailTransport && cleanEmail) {
+    emailDelivery = await dispatchTransactionalEmail({
+      to: cleanEmail,
+      templateKey: 'tracking_otp',
+      template: EmailTemplates.passwordReset({
+        name: (app.founder && app.founder.fullName) || 'Applicant',
+        code,
+        expiresMinutes: 15,
+        loginUrl: `${getPublicBaseUrl()}/startup/status?ref=${encodeURIComponent(targetRef)}`
+      }),
+      idempotencyKey: `track_otp:${targetRef}:${app.trackCodeHash.slice(0, 12)}`,
+      resourceId: targetRef
+    });
+  }
+  return {
+    ok: true,
+    status: 200,
+    expiresAt,
+    emailDelivery,
+    message: (emailDelivery && emailDelivery.confirmed)
+      ? `Verification code sent to ${cleanEmail} (valid 15 minutes).`
+      : `Verification code generated for ${cleanEmail} (valid 15 minutes).`,
+    ...(hasMailTransport ? {} : { verificationCodePreview: code })
+  };
+}
+
+async function trackApplicantApplications({ ref, email, phone, code, contact, token, authContext }) {
+  const allApps = await getAllApplicationsRaw();
+  const resolvedEmail = email || (String(contact || '').includes('@') ? contact : (authContext && authContext.email) || '');
+  const resolvedPhone = phone || (!String(contact || '').includes('@') ? contact : (authContext && authContext.phone) || '');
+
+  if (ref && String(ref).trim()) {
+    const targetRef = sanitizeText(ref, 40).toUpperCase();
+    const match = allApps.find(a => String(a.id || '').toUpperCase() === targetRef);
+    if (!match) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Unable to verify application access. Confirm your Application Reference ID and verification credentials.'
+      };
+    }
+    if (!applicantMatchesRecord(match, { email: resolvedEmail, phone: resolvedPhone, code, token, authContext })) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Verification required: Enter the 6-digit one-time code sent to your registered email or use your secure tracking link.'
+      };
+    }
+    const clean = sanitizeApplicationForClient(match);
+    return { ok: true, status: 200, application: clean, applications: [clean] };
+  }
+
+  const owned = allApps.filter(a => applicantMatchesRecord(a, { email: resolvedEmail, phone: resolvedPhone, code, token, authContext }));
+  if (!token && !(resolvedEmail && code) && !(authContext && (authContext.userId || authContext.startupId))) {
+    return { ok: false, status: 401, error: 'Verify your identity with your registered email and a 6-digit one-time verification code.' };
+  }
+  return { ok: true, status: 200, applications: owned.map(sanitizeApplicationForClient) };
+}
+
+async function respondToApplicationInfoRequest({ applicationId, email, phone, code, contact, token, responseNotes, updates, authContext }) {
+  const allApps = await getAllApplicationsRaw();
+  const app = allApps.find(a => String(a.id || '').toUpperCase() === sanitizeText(applicationId, 40).toUpperCase());
+  if (!app) {
+    return { ok: false, status: 404, error: 'Application not found.' };
+  }
+  const resolvedEmail = email || (String(contact || '').includes('@') ? contact : (authContext && authContext.email) || '');
+  const resolvedPhone = phone || (!String(contact || '').includes('@') ? contact : (authContext && authContext.phone) || '');
+  if (!applicantMatchesRecord(app, { email: resolvedEmail, phone: resolvedPhone, code, token, authContext })) {
+    return { ok: false, status: 403, error: 'Unauthorized: Verification required to update this application.' };
+  }
+  if (!isAdditionalInfoStatus(app.status)) {
+    return { ok: false, status: 400, error: `Application is currently "${app.status}" and is not awaiting additional information.` };
+  }
+  const cleanReply = sanitizeText(responseNotes || '', 1200);
+  if (!cleanReply) {
+    return { ok: false, status: 400, error: 'Please provide the requested details before resubmitting.' };
+  }
+
+  const now = new Date().toISOString();
+  if (updates && typeof updates === 'object') {
+    if (updates.description) app.startup.description = sanitizeText(updates.description, 1200);
+    if (updates.website !== undefined) app.startup.website = sanitizeText(updates.website, 240);
+    if (updates.reasonForJoining) app.requirements.reasonForJoining = sanitizeText(updates.reasonForJoining, 1000);
+  }
+  app.applicantResponse = cleanReply;
+  app.status = 'Under Review';
+  app.updatedAt = now;
+  if (!Array.isArray(app.reviewHistory)) app.reviewHistory = [];
+  app.reviewHistory.push({
+    status: 'Under Review',
+    action: 'info_submitted',
+    by: (app.founder && app.founder.fullName) || 'Applicant',
+    role: authContext ? authContext.role : 'applicant',
+    notes: cleanReply,
+    timestamp: now
+  });
+
+  const saved = await upsertApplicationDoc(app);
+  await createNotification({
+    type: 'review_status_changed',
+    title: 'Additional Information Submitted',
+    message: `${(app.startup && app.startup.name) || app.id} provided follow-up details. Application moved back to Under Review.`,
+    applicationId: saved.id,
+    recipientEmail: saved.applicantEmail,
+    targetRole: 'admin'
+  });
+  await dispatchTransactionalEmail({
+    to: getConfiguredAdminAlertEmail(),
+    templateKey: 'application_info_resubmitted',
+    template: EmailTemplates.applicationAdminAlert({
+      applicationId: saved.id,
+      startupName: (saved.startup && saved.startup.name) || saved.id,
+      founderName: (saved.founder && saved.founder.fullName) || 'Applicant',
+      founderEmail: saved.applicantEmail || '',
+      industry: (saved.startup && saved.startup.industry) || '',
+      city: (saved.founder && saved.founder.city) || '',
+      state: (saved.founder && saved.founder.state) || '',
+      reviewUrl: `${getPublicBaseUrl()}/app.html?login=admin`
+    }),
+    idempotencyKey: `app_info_resubmitted:${saved.id}:${saved.reviewHistory.length}`,
+    resourceId: saved.id
+  });
+  return { ok: true, status: 200, application: sanitizeApplicationForClient(saved), message: 'Additional details submitted. Application moved back to Under Review.' };
+}
+
+async function listApplicationsAdmin({ userRole, status, search }) {
+  if (!isAuthorizedApplicationReviewer(userRole)) {
+    return { ok: false, status: 403, error: 'Access denied: Viewing startup applications requires administrator privileges.' };
+  }
+  const allApps = await getAllApplicationsRaw();
+  const counts = { all: allApps.length };
+  APPLICATION_STATUSES.forEach(s => {
+    counts[s] = allApps.filter(a => {
+      if (s === 'Additional Information Required') return isAdditionalInfoStatus(a.status);
+      return a.status === s;
+    }).length;
+  });
+
+  let filtered = allApps;
+  if (status && status !== 'all') {
+    const lowStatus = String(status).toLowerCase();
+    filtered = filtered.filter(a => {
+      if (lowStatus === 'additional information required' || lowStatus === 'more information required') {
+        return isAdditionalInfoStatus(a.status);
+      }
+      return String(a.status || '').toLowerCase() === lowStatus;
+    });
+  }
+
+  if (search && String(search).trim()) {
+    const q = String(search).trim().toLowerCase();
+    filtered = filtered.filter(a => {
+      const hay = [
+        a.id,
+        a.startup && a.startup.name,
+        a.startup && a.startup.industry,
+        a.founder && a.founder.fullName,
+        a.founder && a.founder.email,
+        a.status
+      ].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  return { ok: true, status: 200, counts, applications: filtered.map(sanitizeApplicationForClient) };
+}
+
+async function reviewApplicationAdmin({ applicationId, action, notes, reviewerName, userRole, approvedWorkspaceIds, approvedPlan, approvedMeetingHours }) {
+  if (!isAuthorizedApplicationReviewer(userRole)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Forbidden: Only authorized incubation administrators can review or approve applications.'
+    };
+  }
+
+  const allApps = await getAllApplicationsRaw();
+  const app = allApps.find(a => String(a.id || '').toUpperCase() === String(applicationId || '').trim().toUpperCase());
+  if (!app) {
+    return { ok: false, status: 404, error: 'Application not found.' };
+  }
+
+  const cleanAction = String(action || '').trim().toLowerCase();
+  const cleanNotes = sanitizeText(notes || '', 1000);
+  const actor = sanitizeText(reviewerName || 'Incubation Admin', 120);
+  const now = new Date().toISOString();
+
+  if ((cleanAction === 'request_info' || cleanAction === 'reject') && !cleanNotes) {
+    return {
+      ok: false,
+      status: 400,
+      error: cleanAction === 'reject'
+        ? 'A rejection reason is required when rejecting an application.'
+        : 'Please specify what additional information is required.'
+    };
+  }
+
+  let nextStatus = app.status;
+  let setupInvitation = null;
+
+  if (app.setupUsed && app.activatedStartupId && cleanAction !== 'reissue_invite') {
+    return { ok: false, status: 409, error: `Application ${app.id} has already completed onboarding (${app.activatedStartupId}) and cannot be modified.` };
+  }
+
+  if (cleanAction === 'reissue_invite') {
+    if (app.status !== 'Approved') {
+      return { ok: false, status: 400, error: 'Setup invitations can only be issued for Approved applications.' };
+    }
+    if (app.setupUsed && app.activatedStartupId) {
+      return { ok: false, status: 409, error: 'Founder account setup has already been completed for this application.' };
+    }
+    const rawSetupToken = crypto.randomBytes(24).toString('hex');
+    const expiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
+    app.setupTokenHash = hashSha256(rawSetupToken);
+    app.setupTokenExpiresAt = expiresAt;
+    app.setupUsed = false;
+    app.setupStatus = 'Invitation Sent';
+    app.setupInvitationSentAt = now;
+    const setupUrl = `/startup/setup?ref=${encodeURIComponent(app.id)}&token=${rawSetupToken}`;
+    setupInvitation = {
+      applicationId: app.id,
+      setupUrl,
+      setupToken: rawSetupToken,
+      expiresAt,
+      invitedEmail: app.applicantEmail || (app.founder && app.founder.email),
+      deliveryChannel: 'pending_dispatch'
+    };
+  } else if (cleanAction === 'under_review' || cleanAction === 'mark_under_review') {
+    if (app.status === 'Approved') {
+      return { ok: false, status: 409, error: 'Approved applications cannot revert back to Under Review.' };
+    }
+    nextStatus = 'Under Review';
+  } else if (cleanAction === 'request_info') {
+    if (app.status === 'Approved') {
+      return { ok: false, status: 409, error: 'Approved applications cannot move to Additional Information Required.' };
+    }
+    nextStatus = 'Additional Information Required';
+  } else if (cleanAction === 'reject') {
+    if (app.status === 'Approved') {
+      return { ok: false, status: 409, error: 'Approved applications cannot be rejected.' };
+    }
+    nextStatus = 'Rejected';
+    app.activatedStartupId = null;
+    app.setupTokenHash = null;
+    app.setupUsed = false;
+    app.setupStatus = 'Revoked';
+  } else if (cleanAction === 'approve') {
+    // Prevent duplicate approvals and repeated startup creation
+    if (app.status === 'Approved' && (app.setupUsed || app.activatedStartupId || app.setupTokenHash)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_APPROVED',
+        error: `Application ${app.id} has already been approved${app.activatedStartupId ? ` (${app.activatedStartupId})` : ''}. Duplicate approval is not permitted.`
+      };
+    }
+    const existingStartupDup = await findDuplicateStartupOrApplication(normalizeStartupKey(app.startup && app.startup.name), app.id);
+    if (existingStartupDup && existingStartupDup.source === 'startup') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DUPLICATE_STARTUP',
+        error: `Startup "${existingStartupDup.name}" (${existingStartupDup.id}) already exists in NEXUS HUB.`
+      };
+    }
+
+    nextStatus = 'Approved';
+    const rawSetupToken = crypto.randomBytes(24).toString('hex');
+    const expiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
+    app.setupTokenHash = hashSha256(rawSetupToken);
+    app.setupTokenExpiresAt = expiresAt;
+    app.setupUsed = false;
+    app.setupStatus = 'Invitation Sent';
+    app.setupInvitationSentAt = now;
+    app.approvedConfig = {
+      allocatedSeats: Array.isArray(approvedWorkspaceIds) ? approvedWorkspaceIds : [],
+      explicitPlan: approvedPlan ? sanitizeText(approvedPlan, 80) : null,
+      explicitMeetingHours: approvedPlan && approvedMeetingHours ? Number(approvedMeetingHours) : 0
+    };
+    const setupUrl = `/startup/setup?ref=${encodeURIComponent(app.id)}&token=${rawSetupToken}`;
+    setupInvitation = {
+      applicationId: app.id,
+      setupUrl,
+      setupToken: rawSetupToken,
+      expiresAt,
+      invitedEmail: app.applicantEmail || (app.founder && app.founder.email),
+      deliveryChannel: 'pending_dispatch'
+    };
+  } else {
+    return { ok: false, status: 400, error: `Invalid review action: "${action}".` };
+  }
+
+  app.status = nextStatus;
+  app.updatedAt = now;
+  app.reviewer = {
+    reviewedBy: actor,
+    reviewerRole: userRole,
+    decision: nextStatus,
+    notes: cleanNotes || `Application marked as ${nextStatus}.`,
+    reviewedAt: now
+  };
+  if (!Array.isArray(app.reviewHistory)) app.reviewHistory = [];
+  app.reviewHistory.push({
+    status: nextStatus,
+    action: cleanAction,
+    by: actor,
+    role: userRole,
+    notes: cleanNotes || `Status updated to ${nextStatus}.`,
+    timestamp: now
+  });
+
+  const savedApp = await upsertApplicationDoc(app);
+  if (nextStatus === 'Approved') {
+    await createNotification({
+      type: 'application_approved',
+      title: 'Application Approved',
+      message: `${savedApp.startup.name} (${savedApp.id}) has been approved by ${actor}.`,
+      applicationId: savedApp.id,
+      recipientEmail: savedApp.applicantEmail,
+      targetRole: 'all'
+    });
+    if (setupInvitation) {
+      await createNotification({
+        type: 'onboarding_invitation_issued',
+        title: 'Founder Account Setup Invitation Issued',
+        message: `Single-use onboarding invitation prepared for ${savedApp.founder.email} (${savedApp.id}).`,
+        applicationId: savedApp.id,
+        recipientEmail: savedApp.applicantEmail,
+        targetRole: 'applicant'
+      });
+    }
+  } else if (nextStatus === 'Rejected') {
+    await createNotification({
+      type: 'application_rejected',
+      title: 'Application Decision Update',
+      message: `${savedApp.startup.name} (${savedApp.id}) status updated to Rejected.`,
+      applicationId: savedApp.id,
+      recipientEmail: savedApp.applicantEmail,
+      targetRole: 'applicant'
+    });
+  } else if (nextStatus === 'Additional Information Required') {
+    await createNotification({
+      type: 'additional_info_requested',
+      title: 'Additional Information Required',
+      message: `Review committee requested more details for ${savedApp.startup.name} (${savedApp.id}): ${cleanNotes}`,
+      applicationId: savedApp.id,
+      recipientEmail: savedApp.applicantEmail,
+      targetRole: 'applicant'
+    });
+  } else {
+    await createNotification({
+      type: 'review_status_changed',
+      title: 'Application Status Updated',
+      message: `${savedApp.startup.name} (${savedApp.id}) moved to "${nextStatus}".`,
+      applicationId: savedApp.id,
+      recipientEmail: savedApp.applicantEmail,
+      targetRole: 'all'
+    });
+  }
+  let decisionEmailResult = null;
+  const decisionRecipient = savedApp.applicantEmail || (savedApp.founder && savedApp.founder.email) || '';
+  if (nextStatus === 'Approved' && decisionRecipient && setupInvitation) {
+    const fullSetupUrl = `${getPublicBaseUrl()}${setupInvitation.setupUrl}`;
+    decisionEmailResult = await dispatchTransactionalEmail({
+      to: decisionRecipient,
+      templateKey: 'application_approved',
+      template: EmailTemplates.applicationApproved({
+        applicationId: savedApp.id,
+        startupName: savedApp.startup && savedApp.startup.name,
+        founderName: (savedApp.founder && savedApp.founder.fullName) || 'Founder',
+        setupUrl: fullSetupUrl,
+        expiresAt: setupInvitation.expiresAt,
+        notes: cleanNotes
+      }),
+      idempotencyKey: `app_approved:${savedApp.id}:${hashSha256(setupInvitation.setupToken).slice(0, 12)}`,
+      resourceId: savedApp.id,
+      meta: { role: 'founder', applicationId: savedApp.id }
+    });
+    setupInvitation.deliveryChannel = decisionEmailResult && decisionEmailResult.confirmed
+      ? 'accepted_by_provider'
+      : 'delivery_failed_retry_available';
+    setupInvitation.emailDelivery = decisionEmailResult;
+  } else if (nextStatus === 'Rejected' && decisionRecipient) {
+    decisionEmailResult = await dispatchTransactionalEmail({
+      to: decisionRecipient,
+      templateKey: 'application_rejected',
+      template: EmailTemplates.applicationRejected({
+        applicationId: savedApp.id,
+        startupName: savedApp.startup && savedApp.startup.name,
+        founderName: (savedApp.founder && savedApp.founder.fullName) || 'Founder',
+        reason: cleanNotes,
+        trackingUrl: `${getPublicBaseUrl()}/startup/status?ref=${encodeURIComponent(savedApp.id)}`
+      }),
+      idempotencyKey: `app_rejected:${savedApp.id}:${now}`,
+      resourceId: savedApp.id,
+      meta: { role: 'founder', applicationId: savedApp.id }
+    });
+  } else if (nextStatus === 'Additional Information Required' && decisionRecipient) {
+    decisionEmailResult = await dispatchTransactionalEmail({
+      to: decisionRecipient,
+      templateKey: 'application_additional_info',
+      template: EmailTemplates.applicationAdditionalInfo({
+        applicationId: savedApp.id,
+        startupName: savedApp.startup && savedApp.startup.name,
+        founderName: (savedApp.founder && savedApp.founder.fullName) || 'Founder',
+        notes: cleanNotes,
+        trackingUrl: `${getPublicBaseUrl()}/startup/status?ref=${encodeURIComponent(savedApp.id)}`
+      }),
+      idempotencyKey: `app_req_info:${savedApp.id}:${savedApp.reviewHistory.length}`,
+      resourceId: savedApp.id,
+      meta: { role: 'founder', applicationId: savedApp.id }
+    });
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    application: sanitizeApplicationForClient(savedApp),
+    setupInvitation,
+    emailDelivery: decisionEmailResult,
+    message: nextStatus === 'Approved'
+      ? `Application ${savedApp.id} approved! Single-use founder onboarding invitation generated for ${savedApp.founder.email}.`
+      : `Application ${savedApp.id} updated to "${nextStatus}".`
+  };
+}
+
+async function verifySetupInvitation({ applicationId, token }) {
+  const targetRef = sanitizeText(applicationId, 40).toUpperCase();
+  const cleanToken = sanitizeText(token, 128);
+  if (!targetRef || !cleanToken) {
+    return { ok: false, status: 403, error: 'A valid application reference and single-use invitation token are required.' };
+  }
+
+  const allApps = await getAllApplicationsRaw();
+  const app = allApps.find(a => String(a.id || '').toUpperCase() === targetRef);
+  if (!app || app.status !== 'Approved') {
+    return { ok: false, status: 403, error: 'Invitation is invalid or the application has not been approved.' };
+  }
+  if (app.setupUsed || !app.setupTokenHash) {
+    return { ok: false, status: 410, error: 'This onboarding invitation has already been used.' };
+  }
+  if (!app.setupTokenExpiresAt || new Date(app.setupTokenExpiresAt).getTime() <= Date.now()) {
+    return { ok: false, status: 410, error: 'This onboarding invitation has expired. Request a new invitation from your incubator administrator.' };
+  }
+  if (hashSha256(cleanToken) !== app.setupTokenHash) {
+    return { ok: false, status: 403, error: 'Invalid or tampered setup invitation token.' };
+  }
+
+  const users = await getAllUsersRaw();
+  const appEmail = normalizeEmail(app.applicantEmail || (app.founder && app.founder.email));
+  const appPhone = normalizePhone10(app.applicantPhone || (app.founder && app.founder.phone));
+  const existingUser = users.find(u => (appEmail && normalizeEmail(u.email) === appEmail) || (appPhone && normalizePhone10(u.phone) === appPhone));
+
+  return {
+    ok: true,
+    status: 200,
+    existingUserFound: Boolean(existingUser),
+    invitation: {
+      applicationId: app.id,
+      startupName: app.startup && app.startup.name,
+      industry: app.startup && app.startup.industry,
+      businessStage: app.startup && app.startup.businessStage,
+      founderName: app.founder && app.founder.fullName,
+      hasPreconfiguredPassword: Boolean(app.accountPasswordHash && app.accountPasswordSalt),
+      expiresAt: app.setupTokenExpiresAt
+    }
+  };
+}
+
+async function buildAuthorizedStartupsForUser(user) {
+  const startupIds = Array.isArray(user && user.startupIds) ? user.startupIds : [];
+  if (startupIds.length === 0) return [];
+  const database = await connectDB();
+  let dbStartups = [];
+  if (database) {
+    dbStartups = await database.collection('startups').find({ id: { $in: startupIds } }, { projection: { _id: 0 } }).toArray();
+  }
+  const appState = await getAppState();
+  const stateStartups = (appState && Array.isArray(appState.startups)) ? appState.startups : [];
+  const byId = new Map();
+  stateStartups.forEach(s => { if (s && startupIds.includes(s.id)) byId.set(s.id, s); });
+  dbStartups.forEach(s => { if (s && startupIds.includes(s.id)) byId.set(s.id, s); });
+  return Array.from(byId.values());
+}
+
+async function completeFounderAccountSetup({ applicationId, token, email, phone, password, confirmPassword }) {
+  const targetRef = sanitizeText(applicationId, 40).toUpperCase();
+  const cleanToken = sanitizeText(token, 128);
+  const cleanEmail = normalizeEmail(email);
+  const cleanPhone = normalizePhone10(phone);
+
+  if (!targetRef || !cleanToken) {
+    return { ok: false, status: 403, error: 'Valid application reference and single-use setup token are required.' };
+  }
+
+  const allApps = await getAllApplicationsRaw();
+  const app = allApps.find(a => String(a.id || '').toUpperCase() === targetRef);
+  if (!app || app.status !== 'Approved') {
+    return { ok: false, status: 403, error: 'Application not found or not approved for onboarding.' };
+  }
+  if (app.setupUsed || !app.setupTokenHash) {
+    return { ok: false, status: 410, error: 'This onboarding setup invitation has already been completed or revoked.' };
+  }
+  if (!app.setupTokenExpiresAt || new Date(app.setupTokenExpiresAt).getTime() <= Date.now()) {
+    return { ok: false, status: 410, error: 'Setup invitation token has expired.' };
+  }
+  if (hashSha256(cleanToken) !== app.setupTokenHash) {
+    return { ok: false, status: 403, error: 'Invalid onboarding invitation token.' };
+  }
+
+  const appEmail = normalizeEmail(app.applicantEmail || (app.founder && app.founder.email));
+  const appPhone = normalizePhone10(app.applicantPhone || (app.founder && app.founder.phone));
+  if (!cleanEmail || !cleanPhone || cleanEmail !== appEmail || cleanPhone !== appPhone) {
+    return { ok: false, status: 403, error: 'Identity verification failed: Email and 10-digit mobile number must match the approved application.' };
+  }
+
+  const users = await getAllUsersRaw();
+  let existingUser = users.find(u => (appEmail && normalizeEmail(u.email) === appEmail) || (appPhone && normalizePhone10(u.phone) === appPhone));
+
+  const passStr = String(password || '');
+  const hasPreconfigured = Boolean(!existingUser && app.accountPasswordHash && app.accountPasswordSalt);
+  if (!passStr && !hasPreconfigured) {
+    return { ok: false, status: 400, error: 'Password must be between 10 and 16 characters.' };
+  }
+  if (passStr && (passStr.length < 10 || passStr.length > 16)) {
+    return { ok: false, status: 400, error: 'Password must be between 10 and 16 characters.' };
+  }
+
+  const now = new Date().toISOString();
+  let userDoc;
+  if (existingUser) {
+    if (!verifyPassword(passStr, existingUser.passwordHash, existingUser.passwordSalt)) {
+      return { ok: false, status: 401, error: 'An account already exists for this email/mobile. Enter your existing NEXUS HUB password to link this startup.' };
+    }
+    userDoc = { ...existingUser };
+  } else {
+    if (passStr && confirmPassword !== undefined && passStr !== String(confirmPassword)) {
+      return { ok: false, status: 400, error: 'Password and confirm password do not match.' };
+    }
+    const { passwordHash, passwordSalt } = passStr
+      ? hashPassword(passStr)
+      : { passwordHash: app.accountPasswordHash, passwordSalt: app.accountPasswordSalt };
+    const nextUserNum = users.length + 1;
+    userDoc = {
+      id: `USR-FND-${nextUserNum}`,
+      fullName: (app.founder && app.founder.fullName) || 'Founder',
+      email: appEmail,
+      phone: appPhone,
+      linkedIn: (app.founder && app.founder.linkedIn) || '',
+      role: 'startup',
+      startupIds: [],
+      activeStartupId: null,
+      passwordHash,
+      passwordSalt,
+      status: 'Active',
+      createdAt: now,
+      updatedAt: now
+    };
+  }
+
+  // Create/activate startup record without duplicates
+  const appState = await getAppState();
+  const database = await connectDB();
+  let dbStartups = database ? await database.collection('startups').find({}).toArray() : [];
+  const stateStartups = (appState && Array.isArray(appState.startups)) ? appState.startups : [];
+  const combinedStartups = [...dbStartups, ...stateStartups];
+  const targetNorm = normalizeStartupKey(app.startup && app.startup.name);
+  let targetStartup = combinedStartups.find(s => normalizeStartupKey(s.name) === targetNorm);
+
+  if (targetStartup && targetStartup.accountSetupCompleted && targetStartup.applicationId !== app.id) {
+    return { ok: false, status: 409, error: `A startup named "${targetStartup.name}" (${targetStartup.id}) is already active in NEXUS HUB.` };
+  }
+
+  if (!targetStartup) {
+    let maxNum = 0;
+    combinedStartups.forEach(s => {
+      const m = String(s.id || '').match(/STP-(?:0)?(\d+)/i);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (!isNaN(n) && n > maxNum) maxNum = n;
+      }
+    });
+    const nextNum = Math.max(maxNum + 1, combinedStartups.length + 1);
+    const nextId = nextNum < 10 ? `STP-0${nextNum}` : `STP-${nextNum}`;
+    const cfg = app.approvedConfig || {};
+    targetStartup = buildStartupFromApplication(
+      app,
+      nextId,
+      (app.reviewer && app.reviewer.reviewedBy) || 'Incubation Admin',
+      {
+        founderUserId: userDoc.id,
+        allocatedSeats: cfg.allocatedSeats || [],
+        explicitPlan: cfg.explicitPlan || null,
+        explicitMeetingHours: cfg.explicitMeetingHours || 0,
+        activated: true
+      }
+    );
+
+    const ins = await insertTableRecord('startups', targetStartup);
+    targetStartup = (ins && ins.doc) ? ins.doc : targetStartup;
+    if (appState) {
+      if (!Array.isArray(appState.startups)) appState.startups = [];
+      if (!appState.startups.some(s => s.id === targetStartup.id)) {
+        appState.startups.unshift(targetStartup);
+        await saveAppState(appState);
+      }
+    }
+  } else {
+    targetStartup.founderUserId = userDoc.id;
+    targetStartup.accountSetupCompleted = true;
+    targetStartup.membershipStatus = 'Active';
+    targetStartup.verification = { ...(targetStartup.verification || {}), verified: true, verifiedAt: now };
+    await updateTableRecord('startups', targetStartup.id, targetStartup);
+  }
+
+  // If admin pre-assigned a subscription plan for this approved application, link it safely now
+  const allSubs = await getAllSubscriptionsRaw();
+  const pendingAppSub = allSubs.find(sub => String(sub.applicationId || '').toUpperCase() === String(app.id).toUpperCase());
+  if (pendingAppSub) {
+    pendingAppSub.startupId = targetStartup.id;
+    pendingAppSub.startupName = targetStartup.name;
+    pendingAppSub.updatedAt = now;
+    await upsertSubscriptionDoc(pendingAppSub);
+
+    const isSubActive = pendingAppSub.status === 'Active';
+    targetStartup.subscriptionId = pendingAppSub.id;
+    targetStartup.planId = pendingAppSub.planId;
+    targetStartup.subscriptionPlan = pendingAppSub.planName;
+    targetStartup.plan = pendingAppSub.planName;
+    targetStartup.subscriptionStatus = pendingAppSub.status;
+    targetStartup.planStartDate = pendingAppSub.startDate;
+    targetStartup.planEndDate = pendingAppSub.endDate;
+    targetStartup.planFee = pendingAppSub.priceINR;
+    targetStartup.includedMeetingHours = isSubActive ? Number(pendingAppSub.monthlyHours || 0) : 0;
+    targetStartup.creditUnitsBalance = isSubActive ? Number(pendingAppSub.creditUnits || 0) : 0;
+    await syncStartupToStorage(targetStartup);
+  }
+
+  // Link startup membership cleanly onto founder user record
+  const currentIds = Array.isArray(userDoc.startupIds) ? userDoc.startupIds.slice() : [];
+  if (!currentIds.includes(targetStartup.id)) currentIds.push(targetStartup.id);
+  userDoc.startupIds = currentIds;
+  userDoc.activeStartupId = targetStartup.id;
+  userDoc.updatedAt = now;
+  const savedUser = await upsertUserDoc(userDoc);
+
+  // Consume single-use token & finalize application audit trail
+  app.setupUsed = true;
+  app.setupStatus = 'Completed';
+  app.setupCompletedAt = now;
+  app.setupTokenHash = null;
+  app.activatedStartupId = targetStartup.id;
+  app.founderUserRef = { userId: savedUser.id, startupId: targetStartup.id, role: 'startup', email: savedUser.email, phone: savedUser.phone };
+  app.updatedAt = now;
+  if (!Array.isArray(app.reviewHistory)) app.reviewHistory = [];
+  app.reviewHistory.push({
+    status: 'Approved',
+    action: 'account_setup_completed',
+    by: savedUser.fullName,
+    role: 'startup',
+    notes: `Founder identity verified and credentials configured. Startup ${targetStartup.name} (${targetStartup.id}) activated.`,
+    timestamp: now
+  });
+  const savedApp = await upsertApplicationDoc(app);
+
+  let activationEmailDelivery = null;
+  if (savedUser.email && emailService.isValidEmail(savedUser.email)) {
+    activationEmailDelivery = await dispatchTransactionalEmail({
+      to: savedUser.email,
+      templateKey: 'founder_activation',
+      template: EmailTemplates.founderActivation({
+        founderName: savedUser.fullName,
+        startupName: targetStartup.name,
+        startupId: targetStartup.id,
+        email: savedUser.email,
+        dashboardUrl: `${getPublicBaseUrl()}/app.html`
+      }),
+      idempotencyKey: `founder_activation:${savedApp.id}:${savedUser.id}`,
+      startupId: targetStartup.id,
+      resourceId: savedUser.id
+    });
+  }
+
+  const authorizedStartups = await buildAuthorizedStartupsForUser(savedUser);
+  const authorizedSummaries = authorizedStartups.map(s => ({ id: s.id, name: s.name, status: s.status }));
+  if (!authorizedSummaries.some(s => s.id === targetStartup.id)) {
+    authorizedSummaries.unshift({ id: targetStartup.id, name: targetStartup.name, status: targetStartup.status });
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    user: sanitizeUserForClient(savedUser),
+    startup: targetStartup,
+    application: sanitizeApplicationForClient(savedApp),
+    emailDelivery: activationEmailDelivery,
+    session: {
+      userId: savedUser.id,
+      role: 'startup',
+      startupId: targetStartup.id,
+      startupName: targetStartup.name,
+      founderName: savedUser.fullName,
+      name: savedUser.fullName,
+      email: savedUser.email,
+      phone: savedUser.phone,
+      startups: authorizedSummaries,
+      timestamp: Date.now()
+    },
+    message: `Account setup complete! Welcome to NEXUS HUB, ${savedUser.fullName}.`
+  };
+}
+
+function getSessionSigningSecret() {
+  return process.env.SESSION_SECRET || process.env.AUTH_SECRET || hashSha256(String(MONGODB_URI || process.env.SMTP_PASSWORD || 'nexus-dev-secret'));
+}
+
+function timingSafeMatchStrings(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function authenticateAdmin({ identifier = '', password = '' }) {
+  const rawId = String(identifier || '').trim().toLowerCase();
+  const passStr = String(password || '');
+  if (!rawId || !passStr) {
+    return { ok: false, status: 400, error: 'Administrator identifier and password are required.' };
+  }
+
+  const users = await getAllUsersRaw();
+  const cleanEmail = rawId.includes('@') ? normalizeEmail(rawId) : '';
+  const cleanPhone = !rawId.includes('@') ? normalizePhone10(rawId) : '';
+  const adminUser = users.find(u =>
+    isAuthorizedApplicationReviewer(u.role) &&
+    ((cleanEmail && normalizeEmail(u.email) === cleanEmail) ||
+     (cleanPhone && normalizePhone10(u.phone) === cleanPhone) ||
+     (u.username && String(u.username).toLowerCase() === rawId))
+  );
+
+  if (adminUser) {
+    if (adminUser.isActive === false || ['inactive', 'suspended', 'disabled'].includes(String(adminUser.status || '').toLowerCase())) {
+      return { ok: false, status: 403, error: 'Administrator account is inactive or suspended.' };
+    }
+    if (!verifyPassword(passStr, adminUser.passwordHash, adminUser.passwordSalt)) {
+      return { ok: false, status: 401, error: 'Invalid administrator credentials.' };
+    }
+    const expiresAt = Date.now() + 12 * 60 * 60 * 1000;
+    const sessionId = `ADM-SES-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const currentSessions = Array.isArray(adminUser.sessions) ? adminUser.sessions.slice(0, 9) : [];
+    const now = new Date().toISOString();
+    currentSessions.unshift({ id: sessionId, deviceLabel: 'Admin Portal', ipMask: 'Verified', expiresAt: new Date(expiresAt).toISOString(), createdAt: now, lastActiveAt: now });
+    adminUser.sessions = currentSessions;
+    adminUser.updatedAt = now;
+    await upsertUserDoc(adminUser);
+
+    const sessionToken = signSessionToken({
+      userId: adminUser.id,
+      role: adminUser.role,
+      name: adminUser.fullName || 'NEXUS Admin',
+      sessionId,
+      tv: Number(adminUser.tokenVersion || 1),
+      exp: expiresAt
+    });
+    return {
+      ok: true,
+      status: 200,
+      sessionToken,
+      role: adminUser.role,
+      name: adminUser.fullName || 'NEXUS Admin',
+      expiresAt
+    };
+  }
+
+  const configuredAdminPass = process.env.ADMIN_PORTAL_PASSWORD ? String(process.env.ADMIN_PORTAL_PASSWORD) : '';
+  if (!configuredAdminPass) {
+    return { ok: false, status: 401, error: 'Administrator account not found or server ADMIN_PORTAL_PASSWORD is not configured.' };
+  }
+
+  const allowedIdentifiers = new Set([
+    'admin', 'superadmin', 'super_admin', 'dev.sharma@nexusincubation.io',
+    'admin@nexusincubation.io', 'admin@nexus.io', '9800011111', '9876543210'
+  ]);
+  const isRecognizedId = allowedIdentifiers.has(rawId) || (cleanPhone && allowedIdentifiers.has(cleanPhone));
+  if (!isRecognizedId || !timingSafeMatchStrings(passStr, configuredAdminPass)) {
+    return { ok: false, status: 401, error: 'Invalid administrator credentials.' };
+  }
+
+  const expiresAt = Date.now() + 12 * 60 * 60 * 1000;
+  const sessionToken = signSessionToken({
+    userId: 'USR-ADMIN-ENV',
+    role: 'super_admin',
+    name: 'NEXUS Super Admin',
+    authScope: 'admin_env',
+    exp: expiresAt
+  });
+  return {
+    ok: true,
+    status: 200,
+    sessionToken,
+    role: 'super_admin',
+    name: 'NEXUS Super Admin',
+    expiresAt
+  };
+}
+
+async function verifyAdminRequestAuth({ sessionToken = '', adminSecretHeader = '' }) {
+  const envApiSecret = process.env.ADMIN_API_SECRET ? String(process.env.ADMIN_API_SECRET).trim() : '';
+  if (envApiSecret && adminSecretHeader && timingSafeMatchStrings(adminSecretHeader, envApiSecret)) {
+    return { ok: true, role: 'super_admin', actorName: 'Verified Server Admin', authMethod: 'admin_api_secret' };
+  }
+
+  if (!sessionToken) {
+    return { ok: false, status: 401, error: 'Unauthorized: Server-verified administrator session token is required.' };
+  }
+
+  const check = verifySessionToken(sessionToken);
+  if (!check.valid) {
+    return {
+      ok: false,
+      status: 401,
+      code: check.reason,
+      error: check.expired ? 'Administrator session expired. Please sign in again.' : 'Invalid administrator session token.'
+    };
+  }
+
+  const payload = check.payload || {};
+  const tokenRole = String(payload.role || '').trim().toLowerCase();
+  if (!isAuthorizedApplicationReviewer(tokenRole)) {
+    return { ok: false, status: 403, error: 'Forbidden: Only authorized administrators may access SMTP configuration or tests.' };
+  }
+
+  if (payload.userId && payload.userId !== 'USR-ADMIN-ENV') {
+    const sessStatus = await validateActiveSession({
+      userId: payload.userId,
+      sessionId: payload.sessionId || '',
+      sessionToken
+    });
+    if (!sessStatus.ok) {
+      return { ok: false, status: sessStatus.status || 401, error: sessStatus.error || 'Administrator session is no longer active.' };
+    }
+  }
+
+  return {
+    ok: true,
+    role: tokenRole,
+    userId: payload.userId || null,
+    actorName: payload.name || 'Verified Administrator',
+    authMethod: 'signed_session_token'
+  };
+}
+
+function signSessionToken(payloadObj) {
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSigningSecret()).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return { valid: false, reason: 'MALFORMED_TOKEN' };
+  const [payloadB64, sig] = token.split('.');
+  if (!payloadB64 || !sig) return { valid: false, reason: 'MALFORMED_TOKEN' };
+  const expectedSig = crypto.createHmac('sha256', getSessionSigningSecret()).update(payloadB64).digest('base64url');
+  try {
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return { valid: false, reason: 'INVALID_SIGNATURE' };
+    }
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (payload.exp && Date.now() > Number(payload.exp)) {
+      return { valid: false, expired: true, reason: 'SESSION_EXPIRED' };
+    }
+    return { valid: true, payload };
+  } catch (e) {
+    return { valid: false, reason: 'INVALID_PAYLOAD' };
+  }
+}
+
+async function validateActiveSession({ userId = '', sessionId = '', sessionToken = '', startupId = '' }) {
+  let tokenPayload = null;
+  if (sessionToken) {
+    const check = verifySessionToken(sessionToken);
+    if (!check.valid) {
+      return { ok: false, status: 401, code: check.reason, error: check.expired ? 'Session expired. Please sign in again.' : 'Invalid session token.' };
+    }
+    tokenPayload = check.payload;
+    if (userId && tokenPayload.userId && tokenPayload.userId !== userId) {
+      return { ok: false, status: 403, code: 'TOKEN_MISMATCH', error: 'Session does not match user.' };
+    }
+    if (startupId && Array.isArray(tokenPayload.startupIds) && tokenPayload.startupIds.length > 0 && !tokenPayload.startupIds.includes(startupId)) {
+      return { ok: false, status: 403, code: 'FORBIDDEN_TENANT', error: 'Access denied: Startup is outside your authorized scope.' };
+    }
+  }
+  const effectiveUserId = userId || (tokenPayload && tokenPayload.userId) || '';
+  const effectiveSessionId = sessionId || (tokenPayload && tokenPayload.sessionId) || '';
+  if (effectiveUserId) {
+    const users = await getAllUsersRaw();
+    const userDoc = users.find(u => u.id === effectiveUserId);
+    if (userDoc) {
+      if (userDoc.isActive === false || ['inactive', 'suspended', 'disabled'].includes(String(userDoc.status || '').toLowerCase())) {
+        return { ok: false, status: 403, code: 'ACCOUNT_INACTIVE', error: 'Account is inactive or suspended.' };
+      }
+      if (tokenPayload && tokenPayload.tv !== undefined && Number(userDoc.tokenVersion || 1) !== Number(tokenPayload.tv)) {
+        return { ok: false, status: 401, code: 'SESSION_REVOKED', error: 'Session was revoked or password was reset. Please log in again.' };
+      }
+      if (effectiveSessionId && Array.isArray(userDoc.sessions)) {
+        const hasSession = userDoc.sessions.some(s => s.id === effectiveSessionId);
+        if (!hasSession) {
+          return { ok: false, status: 401, code: 'SESSION_REVOKED', error: 'Session was revoked or signed out. Please log in again.' };
+        }
+      }
+      if (startupId && Array.isArray(userDoc.startupIds) && userDoc.startupIds.length > 0 && !userDoc.startupIds.includes(startupId)) {
+        return { ok: false, status: 403, code: 'FORBIDDEN_TENANT', error: 'Access denied: Startup is not linked to your account.' };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+async function authenticateFounder({ identifier, password, deviceLabel = 'Web Browser', ipMask = 'Verified Client' }) {
+  const rawId = String(identifier || '').trim();
+  const passStr = String(password || '');
+  if (!rawId || !passStr) {
+    return { ok: false, status: 400, error: 'Mobile number/email and password are required.' };
+  }
+
+  const cleanEmail = rawId.includes('@') ? normalizeEmail(rawId) : '';
+  const cleanPhone = !rawId.includes('@') ? normalizePhone10(rawId) : '';
+  const users = await getAllUsersRaw();
+  const user = users.find(u =>
+    (cleanEmail && normalizeEmail(u.email) === cleanEmail) ||
+    (cleanPhone && normalizePhone10(u.phone) === cleanPhone)
+  );
+
+  if (!user) {
+    return { ok: false, status: 404, code: 'USER_NOT_FOUND', error: 'Account not found in database.' };
+  }
+  if (user.isActive === false || ['inactive', 'suspended', 'disabled'].includes(String(user.status || '').toLowerCase())) {
+    return { ok: false, status: 403, code: 'ACCOUNT_INACTIVE', error: 'This account is inactive or suspended. Contact NEXUS HUB support.' };
+  }
+  if (!verifyPassword(passStr, user.passwordHash, user.passwordSalt)) {
+    return { ok: false, status: 401, error: 'Incorrect password. Please verify your credentials.' };
+  }
+
+  const authorizedStartups = await buildAuthorizedStartupsForUser(user);
+  const activeStartups = authorizedStartups.filter(s =>
+    s.accountSetupCompleted !== false &&
+    !['inactive', 'suspended', 'rejected'].includes(String(s.status || '').toLowerCase())
+  );
+  const primaryStartup = activeStartups.find(s => s.id === user.activeStartupId) || activeStartups[0];
+  if (!primaryStartup) {
+    return { ok: false, status: 403, error: 'Your startup onboarding is inactive or pending completion.' };
+  }
+
+  const now = new Date().toISOString();
+  const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+  const sessionId = `SES-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  const currentSessions = Array.isArray(user.sessions) ? user.sessions.slice(0, 9) : [];
+  currentSessions.unshift({
+    id: sessionId,
+    deviceLabel: sanitizeText(deviceLabel || 'Web Browser', 80),
+    ipMask: sanitizeText(ipMask || 'Verified Client', 40),
+    expiresAt: new Date(expiresAt).toISOString(),
+    createdAt: now,
+    lastActiveAt: now
+  });
+  user.sessions = currentSessions;
+  user.updatedAt = now;
+  const savedUser = await upsertUserDoc(user);
+  const startupIds = activeStartups.map(s => s.id);
+  const sessionToken = signSessionToken({
+    userId: savedUser.id,
+    role: savedUser.role || 'startup',
+    startupId: primaryStartup.id,
+    startupIds,
+    sessionId,
+    tv: Number(savedUser.tokenVersion || 1),
+    exp: expiresAt
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    user: sanitizeUserForClient(savedUser),
+    startup: primaryStartup,
+    startups: activeStartups,
+    session: {
+      sessionId,
+      sessionToken,
+      userId: savedUser.id,
+      role: savedUser.role || 'startup',
+      startupId: primaryStartup.id,
+      startupName: primaryStartup.name,
+      founderName: savedUser.fullName,
+      name: savedUser.fullName,
+      email: savedUser.email,
+      phone: savedUser.phone,
+      startups: activeStartups.map(s => ({ id: s.id, name: s.name, status: s.status })),
+      timestamp: Date.now(),
+      expiresAt
+    }
+  };
+}
+
+async function requestPasswordRecovery({ identifier }) {
+  const raw = String(identifier || '').trim();
+  if (!raw) return { ok: false, status: 400, error: 'Registered email or 10-digit mobile number is required.' };
+  const cleanEmail = raw.includes('@') ? normalizeEmail(raw) : '';
+  const cleanPhone = !raw.includes('@') ? normalizePhone10(raw) : '';
+  const users = await getAllUsersRaw();
+  const user = users.find(u =>
+    (cleanEmail && (normalizeEmail(u.email) === cleanEmail || normalizeEmail(u.recoveryContact) === cleanEmail)) ||
+    (cleanPhone && (normalizePhone10(u.phone) === cleanPhone || normalizePhone10(u.recoveryContact) === cleanPhone))
+  );
+  if (!user) {
+    return { ok: true, status: 200, message: 'If an account matches that contact, a recovery verification code has been issued.' };
+  }
+  const code = String(crypto.randomInt(100000, 999999));
+  const now = Date.now();
+  user.recoveryCodeHash = hashSha256(code);
+  user.recoveryCodeExpiresAt = new Date(now + 15 * 60 * 1000).toISOString();
+  await upsertUserDoc(user);
+  const emailConfigured = hasConfiguredEmailProvider();
+  let emailDelivery = null;
+  if (user.email && emailService.isValidEmail(user.email)) {
+    emailDelivery = await dispatchTransactionalEmail({
+      to: user.email,
+      templateKey: 'password_reset',
+      template: EmailTemplates.passwordReset({
+        name: user.fullName || 'Founder',
+        code,
+        expiresMinutes: 15,
+        loginUrl: `${getPublicBaseUrl()}/app.html`
+      }),
+      idempotencyKey: `pwd_reset:${user.id}:${user.recoveryCodeHash}`,
+      startupId: Array.isArray(user.startupIds) ? user.startupIds[0] : null,
+      resourceId: user.id
+    });
+  }
+  const deliveredViaEmail = Boolean(emailDelivery && emailDelivery.confirmed);
+  return {
+    ok: true,
+    status: 200,
+    deliveryMode: deliveredViaEmail ? 'email' : (emailConfigured ? 'email_failed' : 'in_app_fallback'),
+    emailDelivery,
+    ...(emailConfigured ? {} : { testVerificationCode: code }),
+    message: deliveredViaEmail
+      ? 'Password recovery code sent via email (valid for 15 minutes).'
+      : 'Password recovery code issued (valid for 15 minutes).'
+  };
+}
+
+async function resetPasswordWithRecoveryCode({ identifier, code, newPassword, confirmPassword }) {
+  const raw = String(identifier || '').trim();
+  const cleanCode = String(code || '').trim();
+  const nextPass = String(newPassword || '');
+  if (!raw || !cleanCode || !nextPass) {
+    return { ok: false, status: 400, error: 'Account contact, verification code, and new password are required.' };
+  }
+  if (nextPass.length < 10 || nextPass.length > 16) {
+    return { ok: false, status: 400, error: 'Password must be between 10 and 16 characters.' };
+  }
+  if (confirmPassword !== undefined && nextPass !== String(confirmPassword)) {
+    return { ok: false, status: 400, error: 'Password and confirm password do not match.' };
+  }
+  const cleanEmail = raw.includes('@') ? normalizeEmail(raw) : '';
+  const cleanPhone = !raw.includes('@') ? normalizePhone10(raw) : '';
+  const users = await getAllUsersRaw();
+  const user = users.find(u =>
+    (cleanEmail && (normalizeEmail(u.email) === cleanEmail || normalizeEmail(u.recoveryContact) === cleanEmail)) ||
+    (cleanPhone && (normalizePhone10(u.phone) === cleanPhone || normalizePhone10(u.recoveryContact) === cleanPhone))
+  );
+  if (!user || !user.recoveryCodeHash || !user.recoveryCodeExpiresAt) {
+    return { ok: false, status: 400, error: 'Invalid or expired password recovery request.' };
+  }
+  if (new Date(user.recoveryCodeExpiresAt).getTime() <= Date.now()) {
+    return { ok: false, status: 410, error: 'Recovery verification code has expired.' };
+  }
+  if (hashSha256(cleanCode) !== user.recoveryCodeHash) {
+    return { ok: false, status: 403, error: 'Invalid recovery verification code.' };
+  }
+  const { passwordHash, passwordSalt } = hashPassword(nextPass);
+  const nowIso = new Date().toISOString();
+  user.passwordHash = passwordHash;
+  user.passwordSalt = passwordSalt;
+  user.passwordUpdatedAt = nowIso;
+  user.recoveryCodeHash = null;
+  user.recoveryCodeExpiresAt = null;
+  user.sessions = [];
+  user.tokenVersion = Number(user.tokenVersion || 1) + 1;
+  user.updatedAt = nowIso;
+  await upsertUserDoc(user);
+  await createNotification({
+    type: 'password_changed',
+    category: 'Security',
+    title: 'Password Reset Completed',
+    message: 'Your NEXUS HUB account password was reset and previous sessions were cleared.',
+    recipientUserId: user.id,
+    recipientEmail: user.email,
+    startupId: Array.isArray(user.startupIds) ? user.startupIds[0] : null,
+    targetRole: 'all',
+    targetTab: 'settings',
+    essentialSecurity: true
+  }).catch(() => {});
+  return { ok: true, status: 200, message: 'Password reset successfully. Please sign in with your new password.' };
+}
+
+async function listVisitorsDb({ userRole, startupId }) {
+  const isAdmin = isAdminUserRole(userRole) || String(userRole || '').toLowerCase() === 'reception' || String(userRole || '').toLowerCase() === 'operator';
+  const appState = await getAppState();
+  const list = (appState && Array.isArray(appState.visitors)) ? appState.visitors.slice() : [];
+  const filtered = isAdmin ? list : list.filter(v => v.hostCompany === startupId || v.startupId === startupId);
+  return { ok: true, status: 200, visitors: filtered };
+}
+
+async function createVisitorDb({ startupId, name, phone, email = '', company = 'External Guest', purpose = 'Client Meeting', hostName = 'Founder', room = 'Main Reception', date = '', time = '10:00 AM', bookingId = null }) {
+  const cleanName = sanitizeText(name, 120);
+  const cleanPhone = normalizePhone10(phone);
+  if (!cleanName || cleanName.length < 2) {
+    return { ok: false, status: 400, error: 'Visitor full name is required.' };
+  }
+  if (!isValidIndianMobile10(cleanPhone)) {
+    return { ok: false, status: 400, error: 'Valid 10-digit visitor mobile number starting with 6–9 is required.' };
+  }
+  const appState = await getAppState();
+  if (!appState) return { ok: false, status: 500, error: 'Database state unavailable.' };
+  const startup = (appState.startups || []).find(s => s.id === startupId);
+  if (!Array.isArray(appState.visitors)) appState.visitors = [];
+  const vis = {
+    id: `VIS-${Date.now().toString(36).toUpperCase()}`,
+    passNumber: `PASS-${new Date().getFullYear()}-${crypto.randomInt(1000, 9999)}`,
+    name: cleanName,
+    phone: `+91 ${cleanPhone}`,
+    email: email ? normalizeEmail(email) : '',
+    company: sanitizeText(company || 'External Guest', 120),
+    purpose: sanitizeText(purpose || 'Client Meeting', 120),
+    hostName: sanitizeText(hostName || (startup && startup.founders && startup.founders.name) || 'Host', 120),
+    hostCompany: startupId,
+    startupId,
+    hostCompanyName: (startup && startup.name) || 'NEXUS Venture',
+    room: sanitizeText(room || 'Main Reception', 120),
+    bookingId: bookingId ? sanitizeText(bookingId, 60) : null,
+    date: sanitizeText(date || getISTClock().date, 20),
+    time: sanitizeText(time || '10:00 AM', 20),
+    status: 'Pass Issued',
+    qrToken: crypto.randomBytes(12).toString('hex'),
+    checkInTime: null,
+    checkOutTime: null,
+    createdAt: new Date().toISOString()
+  };
+  appState.visitors.unshift(vis);
+  await saveAppState(appState);
+  await createNotification({
+    type: 'visitor_invited',
+    category: 'Visitors',
+    title: `Visitor Pass Issued: ${vis.name}`,
+    message: `${vis.passNumber} issued for ${vis.name} (${vis.room}, ${vis.date} ${vis.time}).`,
+    startupId,
+    targetRole: 'all',
+    resourceId: vis.passNumber,
+    targetTab: 'contact',
+    dedupeKey: `visitor:${vis.id}:invited`,
+    dedupeWindowMs: 10 * 60 * 1000
+  }).catch(() => {});
+  let visitorEmailDelivery = null;
+  if (vis.email && emailService.isValidEmail(vis.email)) {
+    visitorEmailDelivery = await dispatchTransactionalEmail({
+      to: vis.email,
+      templateKey: 'visitor_invitation',
+      template: EmailTemplates.visitorInvitation({
+        visitorName: vis.name,
+        passNumber: vis.passNumber,
+        hostName: vis.hostName,
+        startupName: vis.hostCompanyName,
+        date: vis.date,
+        time: vis.time,
+        room: vis.room,
+        passUrl: `${getPublicBaseUrl()}/visitors?pass=${encodeURIComponent(vis.passNumber)}&token=${encodeURIComponent(vis.qrToken)}`
+      }),
+      idempotencyKey: `visitor_invite:${vis.id}`,
+      startupId,
+      resourceId: vis.passNumber
+    });
+  }
+  return { ok: true, status: 201, visitor: vis, emailDelivery: visitorEmailDelivery };
+}
+
+async function updateVisitorStatusDb({ visitorId, status, userRole, startupId, actorName = '' }) {
+  const roleLower = String(userRole || '').trim().toLowerCase();
+  const isSecurityOrAdmin = isAdminUserRole(roleLower) || roleLower === 'reception' || roleLower === 'operator';
+  const cleanStatus = sanitizeText(status, 40);
+  if ((cleanStatus === 'Checked In' || cleanStatus === 'Completed' || cleanStatus === 'Checked Out') && !isSecurityOrAdmin) {
+    return { ok: false, status: 403, error: 'Forbidden: Only reception or authorized administrators can perform security check-in/out actions.' };
+  }
+  const appState = await getAppState();
+  const list = (appState && Array.isArray(appState.visitors)) ? appState.visitors : [];
+  const vis = list.find(v => v.id === visitorId || v.passNumber === visitorId);
+  if (!vis) return { ok: false, status: 404, error: 'Visitor record not found.' };
+  if (!isSecurityOrAdmin && vis.hostCompany !== startupId && vis.startupId !== startupId) {
+    return { ok: false, status: 403, error: 'Forbidden: Cannot update visitor outside your startup.' };
+  }
+  const nowIso = new Date().toISOString();
+  vis.status = (cleanStatus === 'Checked Out') ? 'Completed' : cleanStatus;
+  if (vis.status === 'Checked In') {
+    vis.checkInTime = nowIso;
+    vis.verifiedBy = sanitizeText(actorName || 'Reception Desk', 80);
+  } else if (vis.status === 'Completed') {
+    vis.checkOutTime = nowIso;
+  }
+  await saveAppState(appState);
+  const actionMap = { 'Checked In': 'checked_in', 'Completed': 'checked_out', 'Approved': 'approved', 'Rejected': 'rejected', 'Cancelled': 'cancelled' };
+  const notifAction = actionMap[vis.status] || 'approved';
+  await createNotification({
+    type: `visitor_${notifAction}`,
+    category: 'Visitors',
+    title: `Visitor ${vis.status}: ${vis.name}`,
+    message: `${vis.name} (${vis.passNumber}) status updated to ${vis.status}.`,
+    startupId: vis.hostCompany || vis.startupId || startupId,
+    targetRole: 'all',
+    resourceId: vis.passNumber,
+    targetTab: 'contact',
+    dedupeKey: `visitor:${vis.id}:${notifAction}`,
+    dedupeWindowMs: 10 * 60 * 1000
+  }).catch(() => {});
+  if (vis.status === 'Approved' && vis.email && emailService.isValidEmail(vis.email)) {
+    await dispatchTransactionalEmail({
+      to: vis.email,
+      templateKey: 'visitor_invitation',
+      template: EmailTemplates.visitorInvitation({
+        visitorName: vis.name,
+        passNumber: vis.passNumber,
+        hostName: vis.hostName || 'NEXUS Host',
+        startupName: vis.hostCompanyName || 'NEXUS Venture',
+        date: vis.date,
+        time: vis.time,
+        room: vis.room,
+        passUrl: `${getPublicBaseUrl()}/visitors?pass=${encodeURIComponent(vis.passNumber)}&token=${encodeURIComponent(vis.qrToken || '')}`
+      }),
+      idempotencyKey: `visitor_approved_email:${vis.id}`,
+      startupId: vis.hostCompany || vis.startupId || startupId,
+      resourceId: vis.passNumber
+    });
+  }
+  return { ok: true, status: 200, visitor: vis };
+}
+
+async function listStartupMembersDb({ startupId, userRole }) {
+  const startups = await getAllStartupsCombined();
+  const s = startups.find(x => x.id === startupId);
+  if (!s) return { ok: false, status: 404, error: 'Startup not found.' };
+  const members = (Array.isArray(s.teamMembers) ? s.teamMembers : []).map(m => {
+    const clean = { ...m };
+    delete clean.inviteTokenHash;
+    return clean;
+  });
+  return { ok: true, status: 200, members, startupId: s.id, startupName: s.name };
+}
+
+async function inviteStartupMemberDb({ startupId, userRole, name, email, phone = '', role = 'Team Member', desk = 'Hot Desk Zone B' }) {
+  if (isEmployeeRole(userRole)) {
+    return { ok: false, status: 403, error: 'Forbidden: Employees cannot invite or manage team members.' };
+  }
+  const cleanName = sanitizeText(name, 120);
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanName || cleanName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { ok: false, status: 400, error: 'Valid member name and email are required.' };
+  }
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup) return { ok: false, status: 404, error: 'Startup not found.' };
+  if (!Array.isArray(startup.teamMembers)) startup.teamMembers = [];
+  if (startup.teamMembers.some(m => normalizeEmail(m.email) === cleanEmail && m.status !== 'Inactive')) {
+    return { ok: false, status: 409, error: 'A member with this email is already in your startup directory.' };
+  }
+  const cleanRole = sanitizeText(role || 'Team Member', 80);
+  const rawInviteToken = crypto.randomBytes(20).toString('hex');
+  const member = {
+    id: `MEM-${startupId}-${Date.now().toString(36).toUpperCase()}`,
+    startupId,
+    name: cleanName,
+    email: cleanEmail,
+    phone: phone ? `+91 ${normalizePhone10(phone)}` : '',
+    role: cleanRole,
+    isLeader: /founder|ceo|admin/i.test(cleanRole),
+    desk: sanitizeText(desk || 'Hot Desk Zone B', 80),
+    status: 'Invited',
+    inviteTokenHash: hashSha256(rawInviteToken),
+    invitedAt: new Date().toISOString(),
+    joinedDate: new Date().toISOString().slice(0, 10)
+  };
+  startup.teamMembers.push(member);
+  startup.teamSize = startup.teamMembers.filter(m => m.status !== 'Inactive').length;
+  await syncStartupToStorage(startup);
+  await createNotification({
+    type: 'member_invited',
+    category: 'Workspace',
+    title: `Team Member Invited: ${member.name}`,
+    message: `Invitation sent to ${member.name} (${member.role}) for ${startup.name}.`,
+    startupId,
+    recipientEmail: cleanEmail,
+    targetRole: 'all',
+    resourceId: member.id,
+    targetTab: 'members',
+    dedupeKey: `member:${member.id}:invited`
+  }).catch(() => {});
+  const memberEmailDelivery = await dispatchTransactionalEmail({
+    to: cleanEmail,
+    templateKey: 'member_invitation',
+    template: EmailTemplates.memberInvitation({
+      memberName: member.name,
+      startupName: startup.name,
+      role: member.role,
+      desk: member.desk,
+      acceptUrl: `${getPublicBaseUrl()}/members?invite=${encodeURIComponent(member.id)}&token=${rawInviteToken}`
+    }),
+    idempotencyKey: `member_invite_email:${member.id}`,
+    startupId,
+    resourceId: member.id
+  });
+  const safeMember = { ...member };
+  delete safeMember.inviteTokenHash;
+  return { ok: true, status: 201, member: safeMember, emailDelivery: memberEmailDelivery };
+}
+
+async function acceptStartupMemberInviteDb({ startupId, memberId, email = '', token = '' }) {
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup || !Array.isArray(startup.teamMembers)) return { ok: false, status: 404, error: 'Startup or invitation not found.' };
+  const member = startup.teamMembers.find(m => m.id === memberId || (email && normalizeEmail(m.email) === normalizeEmail(email)));
+  if (!member) return { ok: false, status: 404, error: 'Member invitation not found.' };
+  if (token && member.inviteTokenHash && hashSha256(String(token)) !== member.inviteTokenHash) {
+    return { ok: false, status: 403, error: 'Invalid or tampered member invitation token.' };
+  }
+  delete member.inviteTokenHash;
+  member.status = 'Active';
+  member.acceptedAt = new Date().toISOString();
+  await syncStartupToStorage(startup);
+  await createNotification({
+    type: 'member_activated',
+    category: 'Workspace',
+    title: `Membership Activated: ${member.name}`,
+    message: `${member.name} accepted the invitation to join ${startup.name}.`,
+    startupId,
+    targetRole: 'all',
+    resourceId: member.id,
+    targetTab: 'members',
+    dedupeKey: `member:${member.id}:activated`
+  }).catch(() => {});
+  return { ok: true, status: 200, member };
+}
+
+async function updateStartupMemberRoleDb({ startupId, userRole, memberId, newRole, desk }) {
+  if (isEmployeeRole(userRole)) {
+    return { ok: false, status: 403, error: 'Forbidden: Only founders or administrators can change member roles.' };
+  }
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup || !Array.isArray(startup.teamMembers)) return { ok: false, status: 404, error: 'Startup not found.' };
+  const member = startup.teamMembers.find(m => m.id === memberId);
+  if (!member) return { ok: false, status: 404, error: 'Member not found.' };
+  if (newRole) {
+    member.role = sanitizeText(newRole, 80);
+    member.isLeader = /founder|ceo|admin/i.test(member.role);
+  }
+  if (desk !== undefined) member.desk = sanitizeText(desk, 80);
+  member.updatedAt = new Date().toISOString();
+  await syncStartupToStorage(startup);
+  await createNotification({
+    type: 'member_role_changed',
+    category: 'Workspace',
+    title: `Member Role Updated: ${member.name}`,
+    message: `${member.name}'s role in ${startup.name} is now ${member.role}.`,
+    startupId,
+    recipientEmail: member.email,
+    targetRole: 'all',
+    resourceId: member.id,
+    targetTab: 'members',
+    dedupeKey: `member:${member.id}:role:${member.role}`
+  }).catch(() => {});
+  return { ok: true, status: 200, member };
+}
+
+async function removeStartupMemberDb({ startupId, userRole, memberId, deactivateOnly = true }) {
+  if (isEmployeeRole(userRole)) {
+    return { ok: false, status: 403, error: 'Forbidden: Only founders or administrators can remove or deactivate members.' };
+  }
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup || !Array.isArray(startup.teamMembers)) return { ok: false, status: 404, error: 'Startup not found.' };
+  const idx = startup.teamMembers.findIndex(m => m.id === memberId);
+  if (idx === -1) return { ok: false, status: 404, error: 'Member not found.' };
+  const target = startup.teamMembers[idx];
+  if (deactivateOnly) {
+    target.status = 'Inactive';
+    target.deactivatedAt = new Date().toISOString();
+  } else {
+    startup.teamMembers.splice(idx, 1);
+  }
+  startup.teamSize = startup.teamMembers.filter(m => m.status !== 'Inactive').length;
+  await syncStartupToStorage(startup);
+  await createNotification({
+    type: 'member_removed',
+    category: 'Workspace',
+    title: `Member Deactivated: ${target.name}`,
+    message: `${target.name} has been removed from active ${startup.name} workspace access.`,
+    startupId,
+    targetRole: 'all',
+    resourceId: target.id,
+    targetTab: 'members',
+    dedupeKey: `member:${target.id}:removed`
+  }).catch(() => {});
+  return { ok: true, status: 200, member: target };
+}
+
+async function syncStartupToStorage(startupDoc) {
+  if (!startupDoc || !startupDoc.id) return startupDoc;
+  const copy = { ...startupDoc };
+  delete copy._id;
+  await updateTableRecord('startups', copy.id, copy);
+  const appState = await getAppState();
+  if (appState) {
+    if (!Array.isArray(appState.startups)) appState.startups = [];
+    const idx = appState.startups.findIndex(s => s.id === copy.id);
+    if (idx !== -1) appState.startups[idx] = { ...appState.startups[idx], ...copy };
+    else appState.startups.unshift(copy);
+    await saveAppState(appState);
+  }
+  return copy;
+}
+
+const memoryEmailLogs = new Map();
+let memoryAdminEmailMeta = { lastTestResult: null, lastDeliveryAttempt: null };
+
+function getPublicBaseUrl() {
+  if (process.env.PUBLIC_APP_URL) return String(process.env.PUBLIC_APP_URL).replace(/\/+$/, '');
+  if (process.env.APP_URL) return String(process.env.APP_URL).replace(/\/+$/, '');
+  if (process.env.VERCEL_URL) return `https://${String(process.env.VERCEL_URL).replace(/^https?:\/\//, '').replace(/\/+$/, '')}`;
+  return 'https://nexus-coworking-hub.vercel.app';
+}
+
+function getConfiguredAdminAlertEmail() {
+  const explicit = process.env.ADMIN_ALERT_EMAIL || process.env.INCUBATION_ADMIN_EMAIL || process.env.SMTP_FROM_EMAIL || '';
+  if (explicit && emailService.isValidEmail(explicit)) return explicit;
+  return 'admin@nexushub.in';
+}
+
+emailService.attachPersistence({
+  async getDeliveryByKey(idempotencyKey) {
+    if (!idempotencyKey) return null;
+    for (const item of memoryEmailLogs.values()) {
+      if (item.idempotencyKey === idempotencyKey) return item;
+    }
+    const database = await connectDB();
+    if (database) {
+      const doc = await database.collection('email_logs').findOne({ idempotencyKey }, { projection: { _id: 0 } });
+      if (doc) {
+        memoryEmailLogs.set(doc.id, doc);
+        return doc;
+      }
+    }
+    return null;
+  },
+  async getDeliveryById(id) {
+    if (!id) return null;
+    if (memoryEmailLogs.has(id)) return memoryEmailLogs.get(id);
+    const database = await connectDB();
+    if (database) {
+      const doc = await database.collection('email_logs').findOne({ id }, { projection: { _id: 0 } });
+      if (doc) {
+        memoryEmailLogs.set(doc.id, doc);
+        return doc;
+      }
+    }
+    return null;
+  },
+  async upsertDeliveryRecord(record) {
+    if (!record || !record.id) return record;
+    const copy = { ...record };
+    delete copy._id;
+    memoryEmailLogs.set(copy.id, copy);
+    if (memoryEmailLogs.size > 300) {
+      const oldestKey = memoryEmailLogs.keys().next().value;
+      if (oldestKey) memoryEmailLogs.delete(oldestKey);
+    }
+    const database = await connectDB();
+    if (database) {
+      await database.collection('email_logs').updateOne({ id: copy.id }, { $set: copy }, { upsert: true }).catch(() => {});
+    }
+    return copy;
+  },
+  async listDeliveryRecords({ limit = 25 } = {}) {
+    const database = await connectDB();
+    if (database) {
+      const docs = await database.collection('email_logs')
+        .find({}, { projection: { _id: 0, html: 0, text: 0 } })
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .toArray()
+        .catch(() => []);
+      if (Array.isArray(docs) && docs.length) return docs;
+    }
+    return Array.from(memoryEmailLogs.values())
+      .map(({ html, text, ...rest }) => rest)
+      .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+      .slice(0, limit);
+  },
+  async getAdminEmailMeta() {
+    const database = await connectDB();
+    if (database) {
+      const doc = await database.collection('system_meta').findOne({ id: 'smtp_email_meta' }, { projection: { _id: 0 } }).catch(() => null);
+      if (doc) {
+        memoryAdminEmailMeta = {
+          lastTestResult: doc.lastTestResult || null,
+          lastDeliveryAttempt: doc.lastDeliveryAttempt || null
+        };
+      }
+    }
+    return memoryAdminEmailMeta;
+  },
+  async saveAdminEmailMeta(patch) {
+    memoryAdminEmailMeta = { ...memoryAdminEmailMeta, ...(patch || {}) };
+    const database = await connectDB();
+    if (database) {
+      await database.collection('system_meta').updateOne(
+        { id: 'smtp_email_meta' },
+        { $set: { id: 'smtp_email_meta', ...memoryAdminEmailMeta, updatedAt: new Date().toISOString() } },
+        { upsert: true }
+      ).catch(() => {});
+    }
+    return memoryAdminEmailMeta;
+  }
+});
+
+function hasConfiguredEmailProvider() {
+  return emailService.getSmtpConfig().configured;
+}
+
+async function dispatchTransactionalEmail({
+  to,
+  templateKey,
+  template,
+  idempotencyKey = null,
+  startupId = null,
+  resourceId = null,
+  forceRetry = false,
+  respectUserPreference = false,
+  userId = null,
+  meta = null
+}) {
+  if (!to || !template || !template.subject) {
+    return { ok: false, skipped: true, reason: 'missing_recipient_or_template', status: emailService.STATUS.FAILED };
+  }
+  const isHostedRuntime = Boolean(process.env.VERCEL === '1' || process.env.VERCEL_ENV || process.env.NODE_ENV === 'production');
+  if (templateKey !== 'smtp_test' && isHostedRuntime) {
+    const envTarget = String(process.env.VERCEL_ENV || (process.env.NODE_ENV === 'production' ? 'production' : 'preview')).toLowerCase();
+    const allowedAutomated = envTarget === 'production'
+      ? process.env.ENABLE_AUTOMATED_PRODUCTION_EMAILS === 'true'
+      : process.env.ENABLE_AUTOMATED_EMAILS === 'true';
+    if (!allowedAutomated) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: envTarget === 'production' ? 'automated_production_emails_disabled' : 'automated_preview_emails_disabled',
+        status: 'Held (Automated Emails Disabled)'
+      };
+    }
+  }
+  if (respectUserPreference) {
+    try {
+      const pref = await resolveUserNotificationPrefs({ userId, email: to, startupId });
+      if (pref && pref.emailEnabled === false) {
+        return { ok: true, skipped: true, reason: 'email_preference_disabled', status: 'Skipped (User Opt-Out)' };
+      }
+    } catch (e) {}
+  }
+  try {
+    return await emailService.sendEmail({
+      to,
+      subject: template.subject,
+      html: template.html,
+      text: template.text,
+      templateKey: templateKey || 'transactional',
+      idempotencyKey,
+      startupId,
+      resourceId,
+      forceRetry,
+      meta
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: emailService.STATUS.FAILED,
+      confirmed: false,
+      error: (err && err.message) || 'Email dispatch error'
+    };
+  }
+}
+
+const notificationListeners = new Set();
+
+function onNotificationEvent(fn) {
+  if (typeof fn === 'function') {
+    notificationListeners.add(fn);
+    return () => notificationListeners.delete(fn);
+  }
+  return () => {};
+}
+
+function emitNotificationEvent(eventName, payload) {
+  for (const fn of notificationListeners) {
+    try {
+      fn(eventName, payload);
+    } catch (e) {}
+  }
+}
+
+function mapNotificationTypeToCategory(type, explicitCategory = '') {
+  if (explicitCategory) return explicitCategory;
+  const t = String(type || '').toLowerCase();
+  if (t.startsWith('booking_') || t === 'meeting_reminder') return 'Bookings';
+  if (t.startsWith('visitor_')) return 'Visitors';
+  if (t.includes('credit') || t.includes('invoice') || t.includes('payment') || t.includes('subscription') || t.startsWith('plan_')) return 'Billing';
+  if (t.startsWith('workspace_') || t.startsWith('member_')) return 'Workspace';
+  if (t.startsWith('support_ticket')) return 'Support';
+  if (t.includes('password') || t.includes('recovery') || t.startsWith('onboarding_') || t.includes('security')) return 'Security';
+  if (t.includes('application') || t.includes('review_status') || t.includes('additional_info')) return 'Applications';
+  return 'System';
+}
+
+function mapNotificationCategoryToTab(category, type) {
+  const t = String(type || '').toLowerCase();
+  if (t === 'booking_confirmed' || t === 'booking_cancelled' || t === 'booking_rescheduled' || t === 'booking_reminder') return 'bookings';
+  if (t === 'booking_conflict_rejected') return 'meetingRooms';
+  if (t.startsWith('member_')) return 'members';
+  if (category === 'Bookings') return 'bookings';
+  if (category === 'Visitors') return 'contact';
+  if (category === 'Billing') return 'billingCredits';
+  if (category === 'Workspace') return 'workspace';
+  if (category === 'Support') return 'help';
+  if (category === 'Security') return 'settings';
+  if (category === 'Applications') return 'dashboard';
+  return 'dashboard';
+}
+
+function getPreferenceKeyForNotification(type, category, essentialSecurity) {
+  if (essentialSecurity || category === 'Security') return null;
+  const t = String(type || '').toLowerCase();
+  if (t === 'booking_reminder' || t === 'meeting_reminder') return 'meetingReminders';
+  if (category === 'Bookings') return 'bookingUpdates';
+  if (category === 'Visitors') return 'visitorAlerts';
+  if (category === 'Workspace') return 'workspaceUpdates';
+  if (category === 'Billing') return 'billingAlerts';
+  return null;
+}
+
+async function resolveUserNotificationPrefs({ userId = null, email = null, startupId = null }) {
+  try {
+    const users = await getAllUsersRaw();
+    let userDoc = null;
+    if (userId) {
+      userDoc = users.find(u => u.id === userId);
+    }
+    if (!userDoc && email) {
+      const cleanEmail = normalizeEmail(email);
+      userDoc = users.find(u => normalizeEmail(u.email) === cleanEmail || normalizeEmail(u.contactEmail) === cleanEmail);
+    }
+    if (!userDoc && startupId) {
+      userDoc = users.find(u => Array.isArray(u.startupIds) && u.startupIds.includes(startupId));
+    }
+    if (userDoc && userDoc.notificationPreferences) {
+      return { ...DEFAULT_NOTIFICATION_PREFS, ...userDoc.notificationPreferences };
+    }
+  } catch (e) {}
+  return { ...DEFAULT_NOTIFICATION_PREFS };
+}
+
+async function createNotification({
+  type,
+  category = '',
+  title,
+  message,
+  recipientUserId = null,
+  startupId = null,
+  applicationId = null,
+  recipientEmail = null,
+  targetRole = 'all',
+  resourceId = null,
+  targetTab = '',
+  dedupeKey = null,
+  dedupeWindowMs = 6 * 60 * 60 * 1000,
+  essentialSecurity = false,
+  meta = null
+}) {
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const cleanType = sanitizeText(type || 'system', 60);
+  const resolvedCategory = mapNotificationTypeToCategory(cleanType, category);
+  const resolvedTab = sanitizeText(targetTab || mapNotificationCategoryToTab(resolvedCategory, cleanType), 40);
+  const cleanStartupId = startupId ? sanitizeText(startupId, 60) : null;
+  const cleanRecipientUserId = recipientUserId ? sanitizeText(recipientUserId, 60) : null;
+  const cleanRecipientEmail = recipientEmail ? normalizeEmail(recipientEmail) : null;
+  const cleanDedupeKey = dedupeKey ? sanitizeText(dedupeKey, 160) : null;
+
+  // Enforce notification preferences (while keeping essential security alerts always active)
+  if (!essentialSecurity && cleanType !== 'support_ticket_created' && targetRole !== 'admin') {
+    const prefs = await resolveUserNotificationPrefs({
+      userId: cleanRecipientUserId,
+      email: cleanRecipientEmail,
+      startupId: cleanStartupId
+    });
+    if (prefs.inAppEnabled === false) {
+      return { ok: true, skippedByPreference: true, reason: 'inAppEnabled_disabled', id: null };
+    }
+    const prefKey = getPreferenceKeyForNotification(cleanType, resolvedCategory, essentialSecurity);
+    if (prefKey && prefs[prefKey] === false) {
+      return { ok: true, skippedByPreference: true, reason: `${prefKey}_disabled`, id: null };
+    }
+  }
+
+  // Deduplication check to prevent duplicate reminders or spam
+  const database = await connectDB();
+  if (cleanDedupeKey) {
+    const cutoffMs = Number.isFinite(dedupeWindowMs) ? (nowDate.getTime() - dedupeWindowMs) : 0;
+    const dupInMemory = memoryNotifications.find(n =>
+      n.dedupeKey === cleanDedupeKey &&
+      (!cleanStartupId || !n.startupId || n.startupId === cleanStartupId) &&
+      (cutoffMs <= 0 || new Date(n.createdAt).getTime() >= cutoffMs)
+    );
+    if (dupInMemory) {
+      return { ...dupInMemory, deduplicated: true };
+    }
+    if (database) {
+      const query = { dedupeKey: cleanDedupeKey };
+      if (cleanStartupId) query.startupId = cleanStartupId;
+      if (cutoffMs > 0) query.createdAt = { $gte: new Date(cutoffMs).toISOString() };
+      const dupInDb = await database.collection('notifications').findOne(query, { projection: { _id: 0 } });
+      if (dupInDb) {
+        return { ...dupInDb, deduplicated: true };
+      }
+    }
+  }
+
+  const notif = {
+    id: `NTF-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+    recipientUserId: cleanRecipientUserId,
+    startupId: cleanStartupId,
+    applicationId: applicationId ? sanitizeText(applicationId, 40) : null,
+    recipientEmail: cleanRecipientEmail,
+    targetRole: sanitizeText(targetRole || 'all', 40),
+    type: cleanType,
+    category: resolvedCategory,
+    title: sanitizeText(title || 'Notification', 140),
+    message: sanitizeText(message || '', 500),
+    resourceId: resourceId ? sanitizeText(resourceId, 80) : null,
+    targetTab: resolvedTab,
+    dedupeKey: cleanDedupeKey,
+    essentialSecurity: Boolean(essentialSecurity),
+    meta: meta || null,
+    read: false,
+    dismissed: false,
+    emailDeliveryConfirmed: false,
+    emailDeliveryStatus: hasConfiguredEmailProvider() ? 'queued_for_dispatch' : 'no_email_provider_configured',
+    createdAt: now
+  };
+  memoryNotifications.unshift(notif);
+  if (memoryNotifications.length > 250) memoryNotifications.length = 250;
+
+  if (database) {
+    await database.collection('notifications').insertOne({ ...notif });
+    // Lightweight retention pruning: keep read/dismissed notifications for 60 days
+    if (Math.random() < 0.08) {
+      const expireIso = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+      database.collection('notifications').deleteMany({
+        createdAt: { $lt: expireIso },
+        $or: [{ read: true }, { dismissed: true }]
+      }).catch(() => {});
+    }
+  }
+  emitNotificationEvent('notification_created', notif);
+  return notif;
+}
+
+function canCallerAccessNotification(n, { userId = '', userRole = 'startup', startupId = '', email = '' }) {
+  if (!n || n.dismissed) return false;
+  const role = String(userRole || 'startup').trim().toLowerCase();
+  const isAdmin = isAuthorizedApplicationReviewer(role) || role === 'finance_admin';
+  if (isAdmin) return true;
+
+  // Non-admins never receive admin-only alerts
+  if (String(n.targetRole || '').toLowerCase() === 'admin') return false;
+
+  const isEmployee = isEmployeeRole(role);
+  // Protect sensitive billing notifications from unauthorized employees
+  if (isEmployee) {
+    if (n.category === 'Billing' || n.type === 'low_credit_warning' || n.type === 'invoice_issued' || n.type === 'payment_succeeded' || n.type === 'payment_failed' || n.type === 'subscription_renewal_approaching') {
+      return false;
+    }
+    const tr = String(n.targetRole || '').toLowerCase();
+    if (tr === 'founder' || tr === 'startup_admin' || tr === 'billing') {
+      return false;
+    }
+  }
+
+  const cleanUserId = sanitizeText(userId, 60);
+  const cleanStartupId = sanitizeText(startupId, 60);
+  const cleanEmail = email ? normalizeEmail(email) : '';
+
+  // Strict user isolation: if notification targets a specific userId, require match unless admin
+  if (n.recipientUserId && cleanUserId && n.recipientUserId !== cleanUserId) {
+    return false;
+  }
+
+  const matchUserId = Boolean(cleanUserId && n.recipientUserId && n.recipientUserId === cleanUserId);
+  const matchEmail = Boolean(cleanEmail && n.recipientEmail && normalizeEmail(n.recipientEmail) === cleanEmail);
+  const matchStartup = Boolean(cleanStartupId && n.startupId && n.startupId === cleanStartupId);
+
+  return matchUserId || matchEmail || matchStartup;
+}
+
+async function listNotifications({ userId = '', userRole, startupId, email, filter = 'all', page = 1, limit = 40 }) {
+  const database = await connectDB();
+  let all = memoryNotifications.slice();
+  if (database) {
+    const docs = await database.collection('notifications').find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).limit(250).toArray();
+    if (docs.length > 0 || memoryNotifications.length === 0) {
+      all = docs;
+      memoryNotifications = docs;
+    }
+  }
+
+  const accessible = all.filter(n => canCallerAccessNotification(n, { userId, userRole, startupId, email }));
+  const unreadCount = accessible.filter(n => !n.read).length;
+
+  const cleanFilter = String(filter || 'all').trim().toLowerCase();
+  let filtered = accessible;
+  if (cleanFilter === 'unread') {
+    filtered = accessible.filter(n => !n.read);
+  } else if (cleanFilter !== 'all') {
+    filtered = accessible.filter(n =>
+      String(n.category || '').toLowerCase() === cleanFilter ||
+      String(n.type || '').toLowerCase().includes(cleanFilter)
+    );
+  }
+
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 40));
+  const safePage = Math.max(1, Number(page) || 1);
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+  const start = (safePage - 1) * safeLimit;
+  const paged = filtered.slice(start, start + safeLimit);
+
+  return {
+    ok: true,
+    status: 200,
+    notifications: paged,
+    unreadCount,
+    total,
+    page: safePage,
+    totalPages
+  };
+}
+
+async function markNotificationsRead({ notificationIds = [], markAll = false, userId = '', userRole, startupId, email = '' }) {
+  const cleanIds = Array.isArray(notificationIds) ? notificationIds.map(x => sanitizeText(x, 60)).filter(Boolean) : [];
+  const role = String(userRole || 'startup').trim().toLowerCase();
+  const isAdmin = isAuthorizedApplicationReviewer(role) || role === 'finance_admin';
+  const database = await connectDB();
+
+  if (cleanIds.length > 0 && !isAdmin) {
+    let sourceList = memoryNotifications.slice();
+    if (database) {
+      const dbDocs = await database.collection('notifications').find({ id: { $in: cleanIds } }, { projection: { _id: 0 } }).toArray();
+      if (dbDocs.length > 0) sourceList = dbDocs;
+    }
+    const targetDocs = sourceList.filter(n => cleanIds.includes(n.id));
+    if (targetDocs.length > 0 && !targetDocs.some(n => canCallerAccessNotification(n, { userId, userRole, startupId, email }))) {
+      return { ok: false, status: 403, error: 'Access denied: Cannot modify notifications belonging to another user or startup.' };
+    }
+  }
+
+  const modifiedIds = [];
+  memoryNotifications.forEach(n => {
+    const idMatch = markAll || cleanIds.length === 0 || cleanIds.includes(n.id);
+    if (idMatch && canCallerAccessNotification(n, { userId, userRole, startupId, email })) {
+      n.read = true;
+      modifiedIds.push(n.id);
+    }
+  });
+
+  if (database) {
+    let filter = {};
+    if (!markAll && cleanIds.length > 0) {
+      filter = isAdmin ? { id: { $in: cleanIds } } : { id: { $in: cleanIds }, startupId: startupId || '__NONE__' };
+    } else if (!isAdmin) {
+      const orClause = [];
+      if (startupId) orClause.push({ startupId });
+      if (userId) orClause.push({ recipientUserId: userId });
+      if (email) orClause.push({ recipientEmail: normalizeEmail(email) });
+      filter = orClause.length > 0 ? { $or: orClause } : { id: '__NONE__' };
+    }
+    if (Object.keys(filter).length > 0 || isAdmin) {
+      await database.collection('notifications').updateMany(filter, { $set: { read: true } });
+    }
+  }
+
+  emitNotificationEvent('notifications_read', { notificationIds: modifiedIds.length ? modifiedIds : cleanIds, markAll, startupId, userId });
+  return { ok: true, status: 200, updatedCount: modifiedIds.length };
+}
+
+async function dismissNotifications({ notificationIds = [], dismissAll = false, userId = '', userRole, startupId, email = '' }) {
+  const cleanIds = Array.isArray(notificationIds) ? notificationIds.map(x => sanitizeText(x, 60)).filter(Boolean) : [];
+  const role = String(userRole || 'startup').trim().toLowerCase();
+  const isAdmin = isAuthorizedApplicationReviewer(role) || role === 'finance_admin';
+  const database = await connectDB();
+
+  if (cleanIds.length > 0 && !isAdmin) {
+    let sourceList = memoryNotifications.slice();
+    if (database) {
+      const dbDocs = await database.collection('notifications').find({ id: { $in: cleanIds } }, { projection: { _id: 0 } }).toArray();
+      if (dbDocs.length > 0) sourceList = dbDocs;
+    }
+    const targetDocs = sourceList.filter(n => cleanIds.includes(n.id));
+    if (targetDocs.length > 0 && !targetDocs.some(n => canCallerAccessNotification(n, { userId, userRole, startupId, email }))) {
+      return { ok: false, status: 403, error: 'Access denied: Cannot dismiss notifications belonging to another user or startup.' };
+    }
+  }
+
+  const dismissedIds = [];
+  memoryNotifications.forEach(n => {
+    const idMatch = dismissAll || cleanIds.length === 0 || cleanIds.includes(n.id);
+    if (idMatch && canCallerAccessNotification(n, { userId, userRole, startupId, email })) {
+      n.dismissed = true;
+      n.read = true;
+      dismissedIds.push(n.id);
+    }
+  });
+
+  if (database) {
+    let filter = {};
+    if (!dismissAll && cleanIds.length > 0) {
+      filter = isAdmin ? { id: { $in: cleanIds } } : { id: { $in: cleanIds }, startupId: startupId || '__NONE__' };
+    } else if (!isAdmin) {
+      const orClause = [];
+      if (startupId) orClause.push({ startupId });
+      if (userId) orClause.push({ recipientUserId: userId });
+      if (email) orClause.push({ recipientEmail: normalizeEmail(email) });
+      filter = orClause.length > 0 ? { $or: orClause } : { id: '__NONE__' };
+    }
+    if (Object.keys(filter).length > 0 || isAdmin) {
+      await database.collection('notifications').updateMany(filter, { $set: { dismissed: true, read: true } });
+    }
+  }
+
+  emitNotificationEvent('notifications_dismissed', { notificationIds: dismissedIds.length ? dismissedIds : cleanIds, dismissAll, startupId, userId });
+  return { ok: true, status: 200, dismissedCount: dismissedIds.length };
+}
+
+async function generateUpcomingMeetingReminders({ startupId = null, userId = null, email = null } = {}) {
+  try {
+    const ist = getISTClock();
+    const appState = await getAppState();
+    const rooms = await getMeetingRoomsMerged(appState);
+    const nowParts = ist.time.split(':').map(Number);
+    const nowMins = (nowParts[0] || 0) * 60 + (nowParts[1] || 0);
+    const created = [];
+
+    for (const r of rooms) {
+      for (const b of (r.bookings || [])) {
+        if (!b || b.status === 'Cancelled' || b.status === 'Rejected') continue;
+        if (startupId && b.startupId !== startupId) continue;
+        if (b.date !== ist.date) continue;
+        const startMins = parseTimeMinutes(b.startTime);
+        if (startMins === null) continue;
+        const diff = startMins - nowMins;
+        if (diff > 0 && diff <= 60) {
+          const res = await createNotification({
+            type: 'booking_reminder',
+            category: 'Bookings',
+            title: `Upcoming Meeting in ${diff}m`,
+            message: `${r.name}: "${b.title || 'Scheduled Meeting'}" starts at ${b.startTime}.`,
+            recipientUserId: userId || null,
+            recipientEmail: email || null,
+            startupId: b.startupId,
+            resourceId: b.id,
+            targetTab: 'bookings',
+            dedupeKey: `reminder:${b.id}`,
+            dedupeWindowMs: 24 * 60 * 60 * 1000
+          });
+          if (res && !res.deduplicated && !res.skippedByPreference && res.id) {
+            created.push(res);
+          }
+        }
+      }
+    }
+    return created;
+  } catch (e) {
+    return [];
+  }
+}
+
+async function checkLowCreditAndRenewalNotifications({ startupId, userRole = 'startup', userId = null, email = null } = {}) {
+  if (!startupId || isEmployeeRole(userRole)) return [];
+  try {
+    const appState = await getAppState();
+    const startups = await getAllStartupsCombined();
+    const startup = startups.find(s => s.id === startupId);
+    if (!startup) return [];
+
+    const rooms = await getMeetingRoomsMerged(appState);
+    const ist = getISTClock();
+    const currentMonth = ist.date.slice(0, 7);
+    const allowance = creditService.getMonthlyAllowance(startup, rooms, currentMonth, startup.topUps || []);
+    const emitted = [];
+
+    if (allowance && Number(allowance.totalPoolHours) > 0) {
+      const remHrs = Number(allowance.remainingHours || 0);
+      const pct = remHrs / Number(allowance.totalPoolHours);
+      if (remHrs <= 0) {
+        const res = await createNotification({
+          type: 'low_credit_warning',
+          category: 'Billing',
+          title: 'Meeting Credits Depleted',
+          message: `Your monthly meeting credit pool (${allowance.totalPoolHours.toFixed(1)} hrs) is depleted. New bookings will incur overage charges unless topped up.`,
+          startupId: startup.id,
+          recipientUserId: userId || null,
+          recipientEmail: email || (startup.founders && startup.founders.email) || null,
+          targetRole: 'founder',
+          resourceId: currentMonth,
+          targetTab: 'billingCredits',
+          dedupeKey: `low_credit:${startup.id}:${currentMonth}:depleted`,
+          dedupeWindowMs: 48 * 60 * 60 * 1000
+        });
+        if (res && res.id && !res.deduplicated) emitted.push(res);
+      } else if (pct <= 0.2 || remHrs <= 2) {
+        const res = await createNotification({
+          type: 'low_credit_warning',
+          category: 'Billing',
+          title: 'Low Credit Balance Alert',
+          message: `Only ${remHrs.toFixed(1)} hrs (${Math.round(remHrs * 10)} credits) remain in ${allowance.monthLabel || currentMonth}. Consider topping up soon.`,
+          startupId: startup.id,
+          recipientUserId: userId || null,
+          recipientEmail: email || (startup.founders && startup.founders.email) || null,
+          targetRole: 'founder',
+          resourceId: currentMonth,
+          targetTab: 'billingCredits',
+          dedupeKey: `low_credit:${startup.id}:${currentMonth}:low_20`,
+          dedupeWindowMs: 48 * 60 * 60 * 1000
+        });
+        if (res && res.id && !res.deduplicated) emitted.push(res);
+      }
+    }
+
+    const subs = await getAllSubscriptionsRaw();
+    const sub = subs.find(s => s.startupId === startup.id && s.status === 'Active' && s.endDate);
+    if (sub) {
+      const endMs = new Date(sub.endDate).getTime();
+      const daysLeft = Math.ceil((endMs - Date.now()) / (24 * 60 * 60 * 1000));
+      if (daysLeft >= 0 && daysLeft <= 7) {
+        const res = await createNotification({
+          type: 'subscription_renewal_approaching',
+          category: 'Billing',
+          title: 'Subscription Renewal Approaching',
+          message: `Your ${sub.planName} plan renews in ${daysLeft} day${daysLeft === 1 ? '' : 's'} (${String(sub.endDate).slice(0, 10)}).`,
+          startupId: startup.id,
+          recipientUserId: userId || null,
+          recipientEmail: email || (startup.founders && startup.founders.email) || null,
+          targetRole: 'founder',
+          resourceId: sub.id,
+          targetTab: 'billingCredits',
+          dedupeKey: `sub_renewal:${sub.id}:${String(sub.endDate).slice(0, 10)}`,
+          dedupeWindowMs: 7 * 24 * 60 * 60 * 1000
+        });
+        if (res && res.id && !res.deduplicated) emitted.push(res);
+      }
+    }
+    return emitted;
+  } catch (e) {
+    return [];
+  }
+}
+
+function buildSeedPlansFromCatalog() {
+  let catalogPlans = [];
+  try {
+    const catalog = require('./js/planCatalog');
+    catalogPlans = Array.isArray(catalog.PLANS) ? catalog.PLANS : [];
+  } catch (e) {}
+
+  const benefitsByPlan = {
+    starter: 'Hot Desk / Flex Access eligibility, Campus Wi-Fi & Community Events',
+    startup: 'Dedicated Desk eligibility (up to 4 seats), Mentor Office Hours & Demo Days',
+    growth: 'Private Cabin eligibility (up to 8 seats), Dedicated Growth Advisory & Investor Intros',
+    enterprise: 'Executive Wing Private Cabin (12+ seats), Priority Lab Access & Corporate Pilots'
+  };
+
+  const basePlans = catalogPlans.map(p => ({
+    id: p.id,
+    key: p.key || p.id,
+    name: p.name,
+    displayName: p.displayName || p.name,
+    centerId: 'NEXUS-BLR-01',
+    centerName: 'NEXUS HUB Koramangala, Bengaluru',
+    monthlyHours: Number(p.monthlyHours || 0),
+    creditUnits: Number(p.monthlyCredits || 0),
+    workspaceBenefits: benefitsByPlan[p.id] || 'Co-working & Incubation Center Access',
+    workspaceIncluded: true,
+    monthlyPriceINR: Number(p.price || 0),
+    gstRate: Number(p.gstRate !== undefined ? p.gstRate : 18),
+    requiresPaymentActivation: Number(p.price || 0) > 0,
+    description: p.description || '',
+    isActive: true
+  }));
+
+  basePlans.unshift({
+    id: 'cohort_grant',
+    key: 'cohort_grant',
+    name: 'Cohort Zero-Fee Grant',
+    displayName: 'Cohort Scholarship (Sponsored)',
+    centerId: 'NEXUS-BLR-01',
+    centerName: 'NEXUS HUB Koramangala, Bengaluru',
+    monthlyHours: 8,
+    creditUnits: 0,
+    workspaceBenefits: 'Virtual Cohort Access & Community Hot Desk Passes',
+    workspaceIncluded: false,
+    monthlyPriceINR: 0,
+    gstRate: 0,
+    requiresPaymentActivation: false,
+    description: 'Sponsored zero-fee incubation cohort access with 8 monthly room hours and separate credit balance.',
+    isActive: true
+  });
+
+  return basePlans;
+}
+
+async function getMembershipPlansRaw() {
+  const database = await connectDB();
+  if (database) {
+    const col = database.collection('membership_plans');
+    let docs = await col.find({}, { projection: { _id: 0 } }).toArray();
+    if (!docs || docs.length === 0) {
+      const seedPlans = buildSeedPlansFromCatalog();
+      if (seedPlans.length > 0) {
+        await col.insertMany(seedPlans.map(p => ({ ...p })));
+      }
+      docs = seedPlans;
+    }
+    memoryMembershipPlans = docs;
+    return docs;
+  }
+
+  if (memoryMembershipPlans.length === 0) {
+    memoryMembershipPlans = buildSeedPlansFromCatalog();
+  }
+  return memoryMembershipPlans;
+}
+
+async function listMembershipPlans() {
+  const plans = await getMembershipPlansRaw();
+  return { ok: true, status: 200, plans: plans.filter(p => p.isActive !== false) };
+}
+
+async function getAllSubscriptionsRaw() {
+  const database = await connectDB();
+  if (!database) return memorySubscriptions.slice();
+  const docs = await database.collection('subscriptions').find({}, { projection: { _id: 0 } }).sort({ updatedAt: -1 }).toArray();
+  memorySubscriptions = docs;
+  return docs;
+}
+
+async function upsertSubscriptionDoc(doc) {
+  const copy = { ...doc };
+  delete copy._id;
+  const idx = memorySubscriptions.findIndex(s => s.id === copy.id);
+  if (idx !== -1) memorySubscriptions[idx] = copy;
+  else memorySubscriptions.unshift(copy);
+
+  const database = await connectDB();
+  if (database) {
+    await database.collection('subscriptions').updateOne({ id: copy.id }, { $set: copy }, { upsert: true });
+  }
+  return copy;
+}
+
+function isAdminForBillingOrPlan(role) {
+  const r = String(role || '').trim().toLowerCase();
+  return r === 'super_admin' || r === 'admin' || r === 'incubator_admin' || r === 'finance_admin';
+}
+
+async function getAllStartupsCombined() {
+  const database = await connectDB();
+  const dbList = database ? await database.collection('startups').find({}, { projection: { _id: 0 } }).toArray() : [];
+  const appState = await getAppState();
+  const stateList = (appState && Array.isArray(appState.startups)) ? appState.startups : [];
+  const byId = new Map();
+  stateList.forEach(s => { if (s && s.id) byId.set(s.id, s); });
+  dbList.forEach(s => { if (s && s.id) byId.set(s.id, { ...(byId.get(s.id) || {}), ...s }); });
+  return Array.from(byId.values());
+}
+
+async function assignSubscriptionPlanAdmin({ applicationId, startupId, planId, startDate, endDate, paymentAuthorized = false, paymentReference = '', notes = '', reviewerName = 'Admin', userRole = '' }) {
+  if (!isAdminForBillingOrPlan(userRole)) {
+    return { ok: false, status: 403, error: 'Forbidden: Only authorized administrators can assign or change membership plans.' };
+  }
+
+  const plans = await getMembershipPlansRaw();
+  const plan = plans.find(p => p.id === planId || String(p.name || '').toLowerCase() === String(planId || '').toLowerCase());
+  if (!plan) {
+    return { ok: false, status: 404, error: `Membership plan "${planId}" not found in database.` };
+  }
+
+  const allApps = await getAllApplicationsRaw();
+  const app = applicationId ? allApps.find(a => String(a.id || '').toUpperCase() === String(applicationId).trim().toUpperCase()) : null;
+  const startups = await getAllStartupsCombined();
+  const targetStartup = startups.find(s =>
+    (startupId && s.id === startupId) ||
+    (app && app.activatedStartupId && s.id === app.activatedStartupId)
+  ) || null;
+
+  if (!app && !targetStartup) {
+    return { ok: false, status: 404, error: 'Target application or startup record not found.' };
+  }
+  if (app && app.status !== 'Approved') {
+    return { ok: false, status: 400, error: 'Cannot assign a membership plan before the application is Approved.' };
+  }
+
+  const now = new Date().toISOString();
+  const cleanStart = sanitizeText(startDate || now.slice(0, 10), 20);
+  const defaultEnd = (() => {
+    const d = new Date(cleanStart || now);
+    d.setMonth(d.getMonth() + 1);
+    return d.toISOString().slice(0, 10);
+  })();
+  const cleanEnd = sanitizeText(endDate || defaultEnd, 20);
+
+  const basePrice = Number(plan.monthlyPriceINR || 0);
+  const gstRate = Number(plan.gstRate || 0);
+  const gstAmount = Math.round((basePrice * gstRate) / 100);
+  const totalChargeINR = basePrice + gstAmount;
+  const requiresPayment = basePrice > 0;
+  const isActivated = !requiresPayment || Boolean(paymentAuthorized);
+  const nextSubStatus = isActivated ? 'Active' : 'Pending Payment';
+
+  const existingSubs = await getAllSubscriptionsRaw();
+  let sub = existingSubs.find(x =>
+    (targetStartup && x.startupId === targetStartup.id) ||
+    (app && x.applicationId === app.id)
+  );
+
+  if (sub && sub.planId === plan.id && sub.status === nextSubStatus && sub.startDate === cleanStart && sub.endDate === cleanEnd && (!targetStartup || sub.startupId === targetStartup.id)) {
+    return { ok: true, status: 200, idempotentReplay: true, subscription: sub, message: `Subscription already assigned to ${plan.name} (${sub.status}).` };
+  }
+
+  const subId = sub ? sub.id : `SUB-${Date.now().toString(36).toUpperCase()}`;
+  const history = (sub && Array.isArray(sub.assignmentHistory)) ? sub.assignmentHistory.slice() : [];
+  history.push({
+    action: sub ? 'plan_updated' : 'plan_assigned',
+    planId: plan.id,
+    planName: plan.name,
+    status: nextSubStatus,
+    monthlyHours: plan.monthlyHours,
+    creditUnits: plan.creditUnits,
+    totalChargeINR,
+    paymentAuthorized: Boolean(paymentAuthorized),
+    paymentReference: sanitizeText(paymentReference, 80),
+    by: sanitizeText(reviewerName, 120),
+    role: userRole,
+    notes: sanitizeText(notes || `Assigned ${plan.name} (${nextSubStatus}).`, 400),
+    timestamp: now
+  });
+
+  const subDoc = {
+    ...(sub || {}),
+    id: subId,
+    applicationId: app ? app.id : (sub ? sub.applicationId : null),
+    startupId: targetStartup ? targetStartup.id : (sub ? sub.startupId : null),
+    startupName: targetStartup ? targetStartup.name : (app && app.startup ? app.startup.name : 'Startup'),
+    centerId: plan.centerId || 'NEXUS-BLR-01',
+    centerName: plan.centerName || 'NEXUS HUB Koramangala, Bengaluru',
+    planId: plan.id,
+    planName: plan.name,
+    monthlyHours: Number(plan.monthlyHours || 0),
+    creditUnits: Number(plan.creditUnits || 0),
+    workspaceBenefits: plan.workspaceBenefits || '',
+    workspaceIncluded: Boolean(plan.workspaceIncluded),
+    startDate: cleanStart,
+    endDate: cleanEnd,
+    priceINR: basePrice,
+    gstRate,
+    gstAmount,
+    totalChargeINR,
+    status: nextSubStatus,
+    paymentStatus: isActivated ? (requiresPayment ? 'Authorized / Paid' : 'Grant / Free') : 'Pending Payment',
+    paymentReference: sanitizeText(paymentReference, 80) || null,
+    assignedBy: sanitizeText(reviewerName, 120),
+    assignmentHistory: history,
+    activatedAt: isActivated ? now : null,
+    createdAt: sub ? sub.createdAt : now,
+    updatedAt: now
+  };
+
+  const savedSub = await upsertSubscriptionDoc(subDoc);
+
+  if (app) {
+    app.subscriptionId = savedSub.id;
+    app.assignedPlan = { planId: plan.id, planName: plan.name, status: nextSubStatus, totalChargeINR, startDate: cleanStart, endDate: cleanEnd };
+    app.approvedConfig = {
+      ...(app.approvedConfig || {}),
+      explicitPlan: plan.name,
+      explicitMeetingHours: isActivated ? Number(plan.monthlyHours || 0) : 0
+    };
+    app.updatedAt = now;
+    await upsertApplicationDoc(app);
+  }
+
+  let updatedStartup = targetStartup;
+  if (targetStartup) {
+    targetStartup.subscriptionId = savedSub.id;
+    targetStartup.planId = plan.id;
+    targetStartup.subscriptionPlan = plan.name;
+    targetStartup.plan = plan.name;
+    targetStartup.subscriptionStatus = nextSubStatus;
+    targetStartup.planStartDate = cleanStart;
+    targetStartup.planEndDate = cleanEnd;
+    targetStartup.planFee = basePrice;
+    targetStartup.includedMeetingHours = isActivated ? Number(plan.monthlyHours || 0) : 0;
+    targetStartup.creditUnitsBalance = isActivated ? Number(plan.creditUnits || 0) : 0;
+    updatedStartup = await syncStartupToStorage(targetStartup);
+  }
+
+  const recipientEmail = (targetStartup && targetStartup.founders && targetStartup.founders.email) || (app && app.applicantEmail) || null;
+  await createNotification({
+    type: isActivated ? 'plan_activated' : 'plan_assigned',
+    title: isActivated ? 'Membership Plan Activated' : 'Membership Plan Assigned (Activation Pending)',
+    message: `${plan.name} assigned to ${savedSub.startupName} (${nextSubStatus}) — ${plan.monthlyHours} meeting hrs, ${plan.creditUnits} credit units.`,
+    startupId: savedSub.startupId,
+    applicationId: savedSub.applicationId,
+    recipientEmail,
+    targetRole: 'all'
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    subscription: savedSub,
+    startup: updatedStartup,
+    message: `Assigned ${plan.name} to ${savedSub.startupName} (Status: ${nextSubStatus}).`
+  };
+}
+
+async function getSubscriptionsForCaller({ userRole, startupId }) {
+  const subs = await getAllSubscriptionsRaw();
+  if (isAdminForBillingOrPlan(userRole)) {
+    const filtered = startupId ? subs.filter(s => s.startupId === startupId) : subs;
+    return { ok: true, status: 200, subscriptions: filtered };
+  }
+  if (!startupId) {
+    return { ok: false, status: 403, error: 'Startup context required to view subscription.' };
+  }
+  const own = subs.filter(s => s.startupId === startupId);
+  return { ok: true, status: 200, subscriptions: own, subscription: own[0] || null };
+}
+
+async function activateSubscription({ subscriptionId, startupId, planId, paymentConfirmed = false, paymentReference = '', userRole, actorName }) {
+  const isAdmin = isAdminForBillingOrPlan(userRole);
+  const subs = await getAllSubscriptionsRaw();
+  const sub = subs.find(s =>
+    (subscriptionId && s.id === subscriptionId) ||
+    (startupId && s.startupId === startupId)
+  );
+  if (!sub) {
+    return { ok: false, status: 404, error: 'No assigned subscription found for this startup.' };
+  }
+
+  if (!isAdmin && planId && planId !== sub.planId) {
+    return { ok: false, status: 403, error: 'Forbidden: Only authorized administrators can assign or change membership plans.' };
+  }
+  if (!isAdmin && startupId && sub.startupId && sub.startupId !== startupId) {
+    return { ok: false, status: 403, error: 'Forbidden: You can only activate your own startup subscription.' };
+  }
+
+  if (sub.status === 'Active') {
+    return { ok: true, status: 200, idempotentReplay: true, subscription: sub, message: `Subscription ${sub.planName} is already Active.` };
+  }
+
+  if (Number(sub.totalChargeINR || 0) > 0 && !isAdmin && (!paymentConfirmed || !String(paymentReference || '').trim())) {
+    return { ok: false, status: 402, error: 'Payment confirmation reference is required before activating paid plan benefits.' };
+  }
+
+  const now = new Date().toISOString();
+  sub.status = 'Active';
+  sub.paymentStatus = Number(sub.totalChargeINR || 0) > 0 ? 'Authorized / Paid' : 'Grant / Free';
+  sub.paymentReference = sanitizeText(paymentReference, 80) || sub.paymentReference || 'ADMIN-AUTH';
+  sub.activatedAt = now;
+  sub.updatedAt = now;
+  if (!Array.isArray(sub.assignmentHistory)) sub.assignmentHistory = [];
+  sub.assignmentHistory.push({
+    action: 'plan_activated',
+    planId: sub.planId,
+    planName: sub.planName,
+    status: 'Active',
+    monthlyHours: sub.monthlyHours,
+    creditUnits: sub.creditUnits,
+    totalChargeINR: sub.totalChargeINR,
+    paymentReference: sub.paymentReference,
+    by: sanitizeText(actorName || (isAdmin ? 'Admin' : 'Founder'), 120),
+    role: userRole || 'startup',
+    notes: 'Membership plan benefits verified and activated.',
+    timestamp: now
+  });
+
+  const savedSub = await upsertSubscriptionDoc(sub);
+  const startups = await getAllStartupsCombined();
+  const targetStartup = startups.find(s => s.id === sub.startupId);
+  let updatedStartup = null;
+  if (targetStartup) {
+    targetStartup.subscriptionId = savedSub.id;
+    targetStartup.planId = savedSub.planId;
+    targetStartup.subscriptionPlan = savedSub.planName;
+    targetStartup.plan = savedSub.planName;
+    targetStartup.subscriptionStatus = 'Active';
+    targetStartup.includedMeetingHours = Number(savedSub.monthlyHours || 0);
+    targetStartup.creditUnitsBalance = Number(savedSub.creditUnits || 0);
+    updatedStartup = await syncStartupToStorage(targetStartup);
+  }
+
+  await createNotification({
+    type: 'plan_activated',
+    title: 'Membership Plan Activated',
+    message: `${savedSub.planName} is now Active for ${savedSub.startupName} (${savedSub.monthlyHours} hrs/mo, ${savedSub.creditUnits} credits).`,
+    startupId: savedSub.startupId,
+    applicationId: savedSub.applicationId,
+    recipientEmail: (targetStartup && targetStartup.founders && targetStartup.founders.email) || null,
+    targetRole: 'all'
+  });
+
+  return { ok: true, status: 200, subscription: savedSub, startup: updatedStartup, message: `${savedSub.planName} activated successfully.` };
+}
+
+async function getAllWorkspacesCombined() {
+  const database = await connectDB();
+  let wsList = database ? await database.collection('workspaces').find({}, { projection: { _id: 0 } }).toArray() : [];
+  const appState = await getAppState();
+  const stateWs = (appState && Array.isArray(appState.workspaces)) ? appState.workspaces : [];
+  if (wsList.length === 0) wsList = stateWs;
+  if (wsList.length === 0) {
+    const seed = loadInitialSeedData();
+    wsList = (seed && Array.isArray(seed.workspaces)) ? JSON.parse(JSON.stringify(seed.workspaces)) : [];
+  }
+  return wsList;
+}
+
+async function listAvailableWorkspaces({ type = '' } = {}) {
+  const all = await getAllWorkspacesCombined();
+  const available = all.filter(w => {
+    const st = String(w.status || '').toLowerCase();
+    const isFree = st === 'available' && !w.allocatedStartupId;
+    if (!isFree) return false;
+    if (type && String(w.type || '').toLowerCase() !== String(type).toLowerCase()) return false;
+    return true;
+  });
+  return { ok: true, status: 200, workspaces: available, total: all.length };
+}
+
+async function assignWorkspaceToStartupAdmin({ startupId, workspaceId, reviewerName = 'Incubation Admin', userRole = '' }) {
+  if (!isAuthorizedApplicationReviewer(userRole)) {
+    return { ok: false, status: 403, error: 'Forbidden: Only authorized administrators can assign workspaces.' };
+  }
+  if (!startupId || !workspaceId) {
+    return { ok: false, status: 400, error: 'Both startupId and workspaceId are required.' };
+  }
+
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup) {
+    return { ok: false, status: 404, error: `Startup ${startupId} not found.` };
+  }
+
+  const allWs = await getAllWorkspacesCombined();
+  const ws = allWs.find(w => w.id === workspaceId);
+  if (!ws) {
+    return { ok: false, status: 404, error: `Workspace unit ${workspaceId} not found.` };
+  }
+
+  if (String(ws.status || '').toLowerCase() === 'occupied' && ws.allocatedStartupId === startup.id) {
+    return { ok: true, status: 200, idempotentReplay: true, workspace: ws, startup, message: `${ws.label || ws.id} is already assigned to ${startup.name}.` };
+  }
+
+  if (String(ws.status || '').toLowerCase() !== 'available' || (ws.allocatedStartupId && ws.allocatedStartupId !== startup.id)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'WORKSPACE_OCCUPIED',
+      error: `Workspace ${ws.label || ws.id} is currently ${ws.status || 'Occupied'}${ws.allocatedStartupName ? ` by ${ws.allocatedStartupName}` : ''}. Choose an available unit.`
+    };
+  }
+
+  const now = new Date().toISOString();
+  ws.status = 'Occupied';
+  ws.allocatedStartupId = startup.id;
+  ws.allocatedStartupName = startup.name;
+  ws.allocatedAt = now;
+  ws.assignedBy = sanitizeText(reviewerName, 120);
+
+  const database = await connectDB();
+  if (database) {
+    await database.collection('workspaces').updateOne({ id: ws.id }, { $set: ws }, { upsert: true });
+  }
+  const appState = await getAppState();
+  if (appState) {
+    if (!Array.isArray(appState.workspaces)) appState.workspaces = allWs;
+    const idx = appState.workspaces.findIndex(x => x.id === ws.id);
+    if (idx !== -1) appState.workspaces[idx] = ws;
+    else appState.workspaces.push(ws);
+    await saveAppState(appState);
+  }
+
+  const currentSeats = Array.isArray(startup.allocatedSeats) ? startup.allocatedSeats.slice() : [];
+  if (!currentSeats.includes(ws.id)) currentSeats.push(ws.id);
+  startup.allocatedSeats = currentSeats;
+  startup.assignedSpaceLabel = ws.label || ws.id;
+  startup.assignedWorkspace = {
+    id: ws.id,
+    label: ws.label || ws.id,
+    type: ws.type || 'Dedicated Desk',
+    floor: ws.floor || 'Floor 2',
+    capacity: ws.capacity || 1,
+    assignedAt: now,
+    assignedBy: ws.assignedBy
+  };
+  const updatedStartup = await syncStartupToStorage(startup);
+
+  await createNotification({
+    type: 'workspace_assigned',
+    category: 'Workspace',
+    title: 'Workspace Allocated',
+    message: `${ws.label || ws.id} (${ws.type || 'Workspace'}) has been assigned to ${startup.name}.`,
+    startupId: startup.id,
+    applicationId: startup.applicationId || null,
+    recipientEmail: (startup.founders && startup.founders.email) || null,
+    targetRole: 'all',
+    resourceId: ws.id,
+    targetTab: 'workspace',
+    dedupeKey: `ws_assigned:${startup.id}:${ws.id}`,
+    dedupeWindowMs: 12 * 60 * 60 * 1000
+  });
+
+  return { ok: true, status: 200, workspace: ws, startup: updatedStartup, message: `Assigned ${ws.label || ws.id} to ${startup.name}.` };
+}
+
+async function getOnboardingChecklist({ startupId }) {
+  if (!startupId) {
+    return { ok: false, status: 400, error: 'startupId is required.' };
+  }
+
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup) {
+    return { ok: false, status: 404, error: `Startup ${startupId} not found.` };
+  }
+
+  const users = await getAllUsersRaw();
+  const founderUser = users.find(u => u.id === startup.founderUserId || (Array.isArray(u.startupIds) && u.startupIds.includes(startup.id)));
+  const allApps = await getAllApplicationsRaw();
+  const linkedApp = startup.applicationId ? allApps.find(a => a.id === startup.applicationId) : null;
+  const subs = await getAllSubscriptionsRaw();
+  const sub = subs.find(s => s.startupId === startup.id || (startup.applicationId && s.applicationId === startup.applicationId));
+  const workspaces = await getAllWorkspacesCombined();
+  const assignedWorkspaces = workspaces.filter(w => w.allocatedStartupId === startup.id);
+  const appState = await getAppState();
+  const rooms = (appState && Array.isArray(appState.meetingRooms)) ? appState.meetingRooms : [];
+  const inquiries = (appState && Array.isArray(appState.contactInquiries)) ? appState.contactInquiries : [];
+
+  const hasValidContact = Boolean(
+    startup.founders &&
+    startup.founders.email &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(startup.founders.email)) &&
+    normalizePhone10(startup.founders.phone || startup.founders.mobile).length === 10
+  );
+  const hasCredentials = Boolean(
+    (founderUser && founderUser.passwordHash) ||
+    (linkedApp && linkedApp.setupUsed) ||
+    startup.accountSetupCompleted === true
+  );
+  const hasCompleteProfile = Boolean(
+    startup.name &&
+    (startup.sector || startup.category) &&
+    (startup.stage || startup.currentStage) &&
+    String(startup.description || startup.pitchSummary || '').trim().length >= 15
+  );
+  const hasActivePlan = Boolean(
+    (sub && sub.status === 'Active') ||
+    (!linkedApp && startup.subscriptionPlan && Number(startup.includedMeetingHours || 0) > 0 && startup.subscriptionStatus !== 'Pending Payment')
+  );
+  const hasWorkspaceOrRequest = Boolean(
+    assignedWorkspaces.length > 0 ||
+    (Array.isArray(startup.allocatedSeats) && startup.allocatedSeats.length > 0) ||
+    (startup.workspaceRequest && startup.workspaceRequest.requestedAt)
+  );
+  const teamCount = Array.isArray(startup.teamMembers) ? startup.teamMembers.length : 1;
+  const hasTeamMembers = teamCount > 1;
+  const hasBookingActivity = rooms.some(r => Array.isArray(r.bookings) && r.bookings.some(b => b.startupId === startup.id));
+  const hasVisitorActivity = inquiries.some(iq => iq.startupId === startup.id);
+  const hasExploredFeatures = Boolean(hasBookingActivity || hasVisitorActivity || startup.onboardingExplored);
+
+  const items = [
+    { key: 'verify_contact', order: 1, title: 'Verify founder contact information', required: true, completed: hasValidContact, targetTab: 'settings', actionLabel: hasValidContact ? 'Verified' : 'Verify Contact' },
+    { key: 'setup_credentials', order: 2, title: 'Set up account credentials', required: true, completed: hasCredentials, targetTab: 'settings', actionLabel: hasCredentials ? 'Configured' : 'Set Credentials' },
+    { key: 'complete_profile', order: 3, title: 'Complete startup profile', required: true, completed: hasCompleteProfile, targetTab: 'settings', actionLabel: hasCompleteProfile ? 'Complete' : 'Complete Profile' },
+    { key: 'activate_plan', order: 4, title: 'Review and activate assigned membership plan', required: true, completed: hasActivePlan, targetTab: 'billing', actionLabel: hasActivePlan ? 'Active' : (sub ? 'Review & Activate Plan' : 'Awaiting Admin Plan') },
+    { key: 'workspace_check', order: 5, title: 'View assigned workspace or request one if none is assigned', required: true, completed: hasWorkspaceOrRequest, targetTab: 'workspace', actionLabel: assignedWorkspaces.length > 0 ? 'View Workspace' : (startup.workspaceRequest ? 'Request Submitted' : 'View / Request') },
+    { key: 'invite_team', order: 6, title: 'Invite startup team members', required: false, completed: hasTeamMembers, targetTab: 'members', actionLabel: hasTeamMembers ? 'Team Added' : 'Invite Members' },
+    { key: 'explore_features', order: 7, title: 'Explore meeting room booking and visitor management', required: false, completed: hasExploredFeatures, targetTab: 'meetingRooms', actionLabel: hasExploredFeatures ? 'Explored' : 'Explore Rooms' }
+  ];
+
+  const requiredItems = items.filter(i => i.required);
+  const requiredCompletedCount = requiredItems.filter(i => i.completed).length;
+  const requiredTotal = requiredItems.length;
+
+  return {
+    ok: true,
+    status: 200,
+    startupId: startup.id,
+    startupName: startup.name,
+    requiredCompletedCount,
+    requiredTotal,
+    percentComplete: Math.round((requiredCompletedCount / requiredTotal) * 100),
+    allRequiredCompleted: requiredCompletedCount === requiredTotal,
+    assignedWorkspaces,
+    subscription: sub || null,
+    items
+  };
+}
+
+async function submitWorkspaceRequest({ startupId, preferredType = 'Dedicated Desk', seatsNeeded = 2, notes = '', actorName = 'Founder' }) {
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup) return { ok: false, status: 404, error: 'Startup not found.' };
+  const now = new Date().toISOString();
+  startup.workspaceRequest = {
+    id: `WSREQ-${Date.now().toString(36).toUpperCase()}`,
+    preferredType: sanitizeText(preferredType, 60),
+    seatsNeeded: Number(seatsNeeded) || 1,
+    notes: sanitizeText(notes, 400),
+    requestedBy: sanitizeText(actorName, 100),
+    status: 'Pending Admin Assignment',
+    requestedAt: now
+  };
+  const updated = await syncStartupToStorage(startup);
+  await createNotification({
+    type: 'workspace_requested',
+    category: 'Workspace',
+    title: 'Workspace Allocation Requested',
+    message: `${startup.name} requested ${startup.workspaceRequest.preferredType} (${startup.workspaceRequest.seatsNeeded} seats).`,
+    startupId: startup.id,
+    targetRole: 'admin',
+    resourceId: startup.workspaceRequest.id,
+    targetTab: 'workspace'
+  });
+  return { ok: true, status: 200, workspaceRequest: updated.workspaceRequest, message: 'Workspace request submitted to Incubation Administrator.' };
+}
+
+async function updateStartupProfileFounder({ startupId, description, website, sector }) {
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  if (!startup) return { ok: false, status: 404, error: 'Startup not found.' };
+  if (description !== undefined) {
+    const cleanDesc = sanitizeText(description, 1200);
+    if (cleanDesc.length < 15) return { ok: false, status: 400, error: 'Startup description must be at least 15 characters.' };
+    startup.description = cleanDesc;
+    startup.pitchSummary = cleanDesc;
+  }
+  if (website !== undefined) startup.website = sanitizeText(website, 240);
+  if (sector !== undefined && sanitizeText(sector, 80)) {
+    startup.sector = sanitizeText(sector, 80);
+    startup.category = startup.sector;
+  }
+  const updated = await syncStartupToStorage(startup);
+  return { ok: true, status: 200, startup: updated };
+}
+
+const DEFAULT_NOTIFICATION_PREFS = {
+  meetingReminders: true,
+  visitorAlerts: true,
+  bookingUpdates: true,
+  workspaceUpdates: true,
+  billingAlerts: true,
+  emailEnabled: true,
+  inAppEnabled: true
+};
+
+const SUPPORT_TICKET_CATEGORIES = [
+  'Meeting Rooms',
+  'Billing & Credits',
+  'Workspaces',
+  'Visitor Access',
+  'Account & Login',
+  'Other'
+];
+
+const SUPPORT_TICKET_STATUSES = ['Open', 'In Progress', 'Resolved', 'Closed'];
+
+function isEmployeeRole(role) {
+  const r = String(role || '').trim().toLowerCase();
+  return r === 'startup_member' || r === 'employee' || r === 'member';
+}
+
+function isAdminUserRole(role) {
+  const r = String(role || '').trim().toLowerCase();
+  return r === 'super_admin' || r === 'admin' || r === 'incubator_admin' || r === 'finance_admin' || r === 'operator';
+}
+
+function validateSafeImageDataUrl(rawUrl, maxBytes = 1500000) {
+  if (!rawUrl) return { ok: true, value: '' };
+  const s = String(rawUrl).trim();
+  const match = s.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    return { ok: false, error: 'Only PNG, JPEG, or WebP images are supported.' };
+  }
+  const byteLen = Math.ceil((match[2].length * 3) / 4);
+  if (byteLen > maxBytes) {
+    return { ok: false, error: `Image attachment exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KB).` };
+  }
+  return { ok: true, value: s, mimeType: match[1].toLowerCase(), sizeBytes: byteLen };
+}
+
+async function resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder = false }) {
+  const users = await getAllUsersRaw();
+  const cleanUid = sanitizeText(userId || '', 60);
+  const cleanEmail = normalizeEmail(email || '');
+  const normRole = String(userRole || 'startup').trim().toLowerCase();
+
+  let found = null;
+  if (cleanUid) found = users.find(u => u.id === cleanUid);
+  if (!found && cleanEmail) found = users.find(u => normalizeEmail(u.email) === cleanEmail);
+  if (!found && startupId && !isEmployeeRole(normRole) && !isAdminUserRole(normRole)) {
+    found = users.find(u => u.activeStartupId === startupId || (Array.isArray(u.startupIds) && u.startupIds.includes(startupId)));
+  }
+  if (found) return found;
+
+  if (!createIfSeededFounder) return null;
+
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId) || null;
+  const now = new Date().toISOString();
+  const isEmp = isEmployeeRole(normRole);
+  const fName = (!isEmp && startup && startup.founders && startup.founders.name)
+    ? startup.founders.name
+    : (isEmp ? 'Team Member' : (isAdminUserRole(normRole) ? 'Platform Admin' : 'Founder'));
+  const fEmail = cleanEmail || ((!isEmp && startup && startup.founders && startup.founders.email) ? normalizeEmail(startup.founders.email) : `${normRole}-${startupId || 'hub'}@nexushub.local`);
+  const fPhone = (!isEmp && startup && startup.founders && (startup.founders.phone || startup.founders.mobile))
+    ? normalizePhone10(startup.founders.phone || startup.founders.mobile)
+    : '';
+
+  const seedStartups = new Set(['STP-XYZ', 'STP-01', 'STP-02', 'STP-03']);
+  let passObj = {};
+  if (seedStartups.has(startupId) && !isEmp) {
+    passObj = hashPassword('password123');
+  } else if (isEmp) {
+    passObj = hashPassword('password123');
+  }
+
+  const newDoc = {
+    id: cleanUid || `USR-${normRole.toUpperCase().slice(0, 4)}-${startupId || 'HUB'}`,
+    fullName: sanitizeText(fName, 120),
+    email: fEmail,
+    phone: fPhone,
+    bio: '',
+    avatarDataUrl: '',
+    role: normRole,
+    startupIds: startupId ? [startupId] : [],
+    activeStartupId: startupId || null,
+    notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFS },
+    sessions: [],
+    recoveryContact: fEmail,
+    status: 'Active',
+    ...passObj,
+    createdAt: now,
+    updatedAt: now
+  };
+  return await upsertUserDoc(newDoc);
+}
+
+function buildSanitizedSettingsResponse(userDoc, startup, userRole, currentSessionId) {
+  const canEditStartup = !isEmployeeRole(userRole) && Boolean(startup);
+  const profile = userDoc ? {
+    id: userDoc.id,
+    fullName: userDoc.fullName || '',
+    email: userDoc.email || '',
+    contactEmail: userDoc.contactEmail || userDoc.email || '',
+    phone: userDoc.phone || '',
+    bio: userDoc.bio || '',
+    avatarDataUrl: userDoc.avatarDataUrl || '',
+    role: userDoc.role || userRole,
+    recoveryContact: userDoc.recoveryContact || userDoc.email || '',
+    recoveryUpdatedAt: userDoc.recoveryUpdatedAt || null
+  } : {
+    id: '',
+    fullName: (startup && startup.founders && startup.founders.name) || 'Member',
+    email: (startup && startup.founders && startup.founders.email) || '',
+    contactEmail: (startup && startup.founders && startup.founders.email) || '',
+    phone: (startup && startup.founders && (startup.founders.phone || startup.founders.mobile)) || '',
+    bio: '',
+    avatarDataUrl: '',
+    role: userRole,
+    recoveryContact: '',
+    recoveryUpdatedAt: null
+  };
+
+  const prefs = {
+    ...DEFAULT_NOTIFICATION_PREFS,
+    ...((userDoc && userDoc.notificationPreferences) || {})
+  };
+
+  const rawSessions = (userDoc && Array.isArray(userDoc.sessions)) ? userDoc.sessions : [];
+  let sessions = rawSessions.map((s, idx) => ({
+    id: s.id,
+    deviceLabel: s.deviceLabel || 'Web Browser',
+    ipMask: s.ipMask || 'Verified Client',
+    createdAt: s.createdAt,
+    lastActiveAt: s.lastActiveAt || s.createdAt,
+    current: currentSessionId ? (s.id === currentSessionId) : (idx === 0)
+  }));
+  if (sessions.length === 0) {
+    sessions = [{
+      id: currentSessionId || 'SES-CURRENT',
+      deviceLabel: 'Current Browser Session',
+      ipMask: 'Active Session',
+      createdAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+      current: true
+    }];
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    profile,
+    notificationPreferences: prefs,
+    sessions,
+    startup: startup ? {
+      id: startup.id,
+      name: startup.name || '',
+      sector: startup.sector || startup.category || '',
+      category: startup.category || startup.sector || '',
+      description: startup.description || startup.pitchSummary || '',
+      stage: startup.stage || '',
+      website: startup.website || '',
+      teamSize: startup.teamSize || startup.numberOfEmployees || 1,
+      headquarters: startup.headquarters || '',
+      city: startup.city || '',
+      state: startup.state || '',
+      founders: startup.founders || {},
+      teamMembersCount: Array.isArray(startup.teamMembers) ? startup.teamMembers.length : (startup.teamSize || 1)
+    } : null,
+    permissions: { canEditStartup }
+  };
+}
+
+async function getUserSettingsProfile({ userId, email, startupId, userRole, sessionId }) {
+  const userDoc = await resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder: true });
+  const startups = await getAllStartupsCombined();
+  const targetStartupId = startupId || (userDoc && userDoc.activeStartupId) || null;
+  const startup = targetStartupId ? startups.find(s => s.id === targetStartupId) : null;
+  return buildSanitizedSettingsResponse(userDoc, startup, userRole, sessionId);
+}
+
+async function updateUserSettingsProfile({ userId, email, startupId, userRole, sessionId, fullName, phone, contactEmail, bio, avatarDataUrl }) {
+  const userDoc = await resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder: true });
+  if (!userDoc) return { ok: false, status: 404, error: 'User profile not found.' };
+
+  if (fullName !== undefined) {
+    const cleanName = sanitizeText(fullName, 120);
+    if (cleanName.length < 2) {
+      return { ok: false, status: 400, error: 'Full name must be at least 2 characters.' };
+    }
+    userDoc.fullName = cleanName;
+  }
+
+  if (phone !== undefined && String(phone).trim() !== '') {
+    const cleanPhone = normalizePhone10(phone);
+    if (!isValidIndianMobile10(cleanPhone)) {
+      return { ok: false, status: 400, error: 'Please enter a valid 10-digit Indian mobile number.' };
+    }
+    userDoc.phone = cleanPhone;
+  }
+
+  if (contactEmail !== undefined && String(contactEmail).trim() !== '') {
+    const cleanContactEmail = normalizeEmail(contactEmail);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanContactEmail)) {
+      return { ok: false, status: 400, error: 'Please enter a valid contact email address.' };
+    }
+    userDoc.contactEmail = cleanContactEmail;
+  }
+
+  if (bio !== undefined) {
+    userDoc.bio = sanitizeText(bio, 400);
+  }
+
+  if (avatarDataUrl !== undefined) {
+    const imgCheck = validateSafeImageDataUrl(avatarDataUrl, 750 * 1024);
+    if (!imgCheck.ok) {
+      return { ok: false, status: 400, error: imgCheck.error };
+    }
+    userDoc.avatarDataUrl = imgCheck.value;
+  }
+
+  userDoc.updatedAt = new Date().toISOString();
+  const saved = await upsertUserDoc(userDoc);
+  const startups = await getAllStartupsCombined();
+  const startup = startupId ? startups.find(s => s.id === startupId) : null;
+  const resp = buildSanitizedSettingsResponse(saved, startup, userRole, sessionId);
+  resp.message = 'Profile updated successfully.';
+  return resp;
+}
+
+async function changeUserPassword({ userId, email, startupId, userRole, sessionId, currentPassword, newPassword, confirmPassword }) {
+  const userDoc = await resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder: true });
+  if (!userDoc) {
+    return { ok: false, status: 404, error: 'User account not found.' };
+  }
+  const curPass = String(currentPassword || '');
+  const nextPass = String(newPassword || '');
+  if (!curPass || !nextPass) {
+    return { ok: false, status: 400, error: 'Current password and new password are required.' };
+  }
+  if (!verifyPassword(curPass, userDoc.passwordHash, userDoc.passwordSalt)) {
+    return { ok: false, status: 401, error: 'Current password is incorrect.' };
+  }
+  if (nextPass.length < 10 || nextPass.length > 16) {
+    return { ok: false, status: 400, error: 'New password must be between 10 and 16 characters.' };
+  }
+  if (confirmPassword !== undefined && nextPass !== String(confirmPassword)) {
+    return { ok: false, status: 400, error: 'New password and confirmation do not match.' };
+  }
+  if (curPass === nextPass) {
+    return { ok: false, status: 400, error: 'New password must differ from your current password.' };
+  }
+
+  const { passwordHash, passwordSalt } = hashPassword(nextPass);
+  const now = new Date().toISOString();
+  userDoc.passwordHash = passwordHash;
+  userDoc.passwordSalt = passwordSalt;
+  userDoc.passwordUpdatedAt = now;
+  userDoc.tokenVersion = Number(userDoc.tokenVersion || 1) + 1;
+  if (Array.isArray(userDoc.sessions)) {
+    userDoc.sessions = sessionId ? userDoc.sessions.filter(s => s.id === sessionId) : userDoc.sessions.slice(0, 1);
+  }
+  userDoc.updatedAt = now;
+  await upsertUserDoc(userDoc);
+  await createNotification({
+    type: 'password_changed',
+    category: 'Security',
+    title: 'Account Password Updated',
+    message: 'Your NEXUS HUB password was updated and other active sessions were signed out.',
+    recipientUserId: userDoc.id,
+    recipientEmail: userDoc.email,
+    startupId: startupId || (Array.isArray(userDoc.startupIds) && userDoc.startupIds[0]) || null,
+    targetRole: 'all',
+    targetTab: 'settings',
+    essentialSecurity: true
+  }).catch(() => {});
+  return { ok: true, status: 200, message: 'Password updated securely and other sessions signed out.' };
+}
+
+async function revokeUserSessions({ userId, email, startupId, userRole, sessionId, targetSessionId = null, allOther = false }) {
+  const userDoc = await resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder: true });
+  if (!userDoc) return { ok: false, status: 404, error: 'User account not found.' };
+  const existing = Array.isArray(userDoc.sessions) ? userDoc.sessions : [];
+  if (allOther) {
+    userDoc.sessions = sessionId ? existing.filter(s => s.id === sessionId) : existing.slice(0, 1);
+    userDoc.tokenVersion = Number(userDoc.tokenVersion || 1) + 1;
+  } else if (targetSessionId) {
+    if (sessionId && targetSessionId === sessionId) {
+      return { ok: false, status: 400, error: 'Use Sign Out to end your current session.' };
+    }
+    userDoc.sessions = existing.filter(s => s.id !== targetSessionId);
+  }
+  userDoc.updatedAt = new Date().toISOString();
+  const saved = await upsertUserDoc(userDoc);
+  const startups = await getAllStartupsCombined();
+  const startup = startupId ? startups.find(s => s.id === startupId) : null;
+  const resp = buildSanitizedSettingsResponse(saved, startup, userRole, sessionId);
+  resp.message = allOther ? 'All other active sessions have been signed out.' : 'Selected session signed out.';
+  return resp;
+}
+
+async function updateAccountRecovery({ userId, email, startupId, userRole, recoveryContact }) {
+  const userDoc = await resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder: true });
+  if (!userDoc) return { ok: false, status: 404, error: 'User account not found.' };
+  const raw = String(recoveryContact || '').trim();
+  if (!raw) return { ok: false, status: 400, error: 'Recovery email or 10-digit mobile number is required.' };
+  const isEmail = raw.includes('@');
+  if (isEmail) {
+    const cleanEmail = normalizeEmail(raw);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { ok: false, status: 400, error: 'Invalid recovery email address.' };
+    }
+    userDoc.recoveryContact = cleanEmail;
+  } else {
+    const cleanPhone = normalizePhone10(raw);
+    if (!isValidIndianMobile10(cleanPhone)) {
+      return { ok: false, status: 400, error: 'Invalid 10-digit recovery mobile number.' };
+    }
+    userDoc.recoveryContact = cleanPhone;
+  }
+  userDoc.recoveryUpdatedAt = new Date().toISOString();
+  userDoc.updatedAt = userDoc.recoveryUpdatedAt;
+  const saved = await upsertUserDoc(userDoc);
+  await createNotification({
+    type: 'recovery_updated',
+    category: 'Security',
+    title: 'Recovery Contact Updated',
+    message: `Account recovery contact updated to ${saved.recoveryContact}.`,
+    recipientUserId: saved.id,
+    recipientEmail: saved.email,
+    startupId: startupId || (Array.isArray(saved.startupIds) && saved.startupIds[0]) || null,
+    targetRole: 'all',
+    targetTab: 'settings',
+    essentialSecurity: true
+  }).catch(() => {});
+  return { ok: true, status: 200, recoveryContact: saved.recoveryContact, recoveryUpdatedAt: saved.recoveryUpdatedAt, message: 'Account recovery contact updated.' };
+}
+
+async function updateNotificationPreferences({ userId, email, startupId, userRole, preferences }) {
+  const userDoc = await resolveCallerUserDoc({ userId, email, startupId, userRole, createIfSeededFounder: true });
+  if (!userDoc) return { ok: false, status: 404, error: 'User account not found.' };
+  const incoming = (preferences && typeof preferences === 'object') ? preferences : {};
+  const current = { ...DEFAULT_NOTIFICATION_PREFS, ...(userDoc.notificationPreferences || {}) };
+  const nextPrefs = {
+    meetingReminders: incoming.meetingReminders !== undefined ? Boolean(incoming.meetingReminders) : current.meetingReminders,
+    visitorAlerts: incoming.visitorAlerts !== undefined ? Boolean(incoming.visitorAlerts) : current.visitorAlerts,
+    bookingUpdates: incoming.bookingUpdates !== undefined ? Boolean(incoming.bookingUpdates) : current.bookingUpdates,
+    workspaceUpdates: incoming.workspaceUpdates !== undefined ? Boolean(incoming.workspaceUpdates) : current.workspaceUpdates,
+    billingAlerts: incoming.billingAlerts !== undefined ? Boolean(incoming.billingAlerts) : current.billingAlerts,
+    emailEnabled: incoming.emailEnabled !== undefined ? Boolean(incoming.emailEnabled) : current.emailEnabled,
+    inAppEnabled: incoming.inAppEnabled !== undefined ? Boolean(incoming.inAppEnabled) : current.inAppEnabled
+  };
+  userDoc.notificationPreferences = nextPrefs;
+  userDoc.updatedAt = new Date().toISOString();
+  await upsertUserDoc(userDoc);
+  return { ok: true, status: 200, notificationPreferences: nextPrefs, message: 'Notification preferences saved.' };
+}
+
+async function updateStartupProfileByAuthorizedRole({ startupId, callerStartupId, userRole, userId, email, updates = {} }) {
+  if (isEmployeeRole(userRole)) {
+    return { ok: false, status: 403, error: 'Access denied: Employees are not authorized to edit startup-wide information.' };
+  }
+  const targetId = sanitizeText(startupId || callerStartupId || '', 60);
+  if (!isAdminUserRole(userRole) && callerStartupId && targetId !== callerStartupId) {
+    return { ok: false, status: 403, error: 'Access denied: You can only update your own startup profile.' };
+  }
+  if (!isAdminUserRole(userRole) && (userId || email)) {
+    const userDoc = await resolveCallerUserDoc({ userId, email, startupId: callerStartupId, userRole, createIfSeededFounder: false });
+    if (userDoc && Array.isArray(userDoc.startupIds) && userDoc.startupIds.length > 0 && !userDoc.startupIds.includes(targetId)) {
+      return { ok: false, status: 403, error: 'Access denied: Startup is not linked to your founder account.' };
+    }
+  }
+
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === targetId);
+  if (!startup) return { ok: false, status: 404, error: 'Startup not found.' };
+
+  if (updates.name !== undefined) {
+    const cleanName = sanitizeText(updates.name, 140);
+    if (cleanName.length < 2) return { ok: false, status: 400, error: 'Startup name must be at least 2 characters.' };
+    startup.name = cleanName;
+  }
+  if (updates.sector !== undefined || updates.industry !== undefined) {
+    const cleanSector = sanitizeText(updates.sector !== undefined ? updates.sector : updates.industry, 80);
+    if (cleanSector) {
+      startup.sector = cleanSector;
+      startup.category = cleanSector;
+    }
+  }
+  if (updates.description !== undefined) {
+    const cleanDesc = sanitizeText(updates.description, 1200);
+    if (cleanDesc.length < 15) return { ok: false, status: 400, error: 'Startup description must be at least 15 characters.' };
+    startup.description = cleanDesc;
+    startup.pitchSummary = cleanDesc;
+  }
+  if (updates.website !== undefined) startup.website = sanitizeText(updates.website, 240);
+  if (updates.headquarters !== undefined) startup.headquarters = sanitizeText(updates.headquarters, 160);
+  if (updates.teamSize !== undefined) {
+    const num = parseInt(updates.teamSize, 10);
+    if (!isNaN(num) && num >= 1 && num <= 500) {
+      startup.teamSize = num;
+      startup.numberOfEmployees = num;
+    }
+  }
+  if (!startup.founders || typeof startup.founders !== 'object') startup.founders = {};
+  if (updates.founderName !== undefined && sanitizeText(updates.founderName, 120)) {
+    startup.founders.name = sanitizeText(updates.founderName, 120);
+  }
+  if (updates.founderEmail !== undefined && String(updates.founderEmail).trim()) {
+    const cleanFEmail = normalizeEmail(updates.founderEmail);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanFEmail)) {
+      return { ok: false, status: 400, error: 'Invalid startup contact email.' };
+    }
+    startup.founders.email = cleanFEmail;
+  }
+  if (updates.founderPhone !== undefined && String(updates.founderPhone).trim()) {
+    const cleanFPhone = normalizePhone10(updates.founderPhone);
+    if (!isValidIndianMobile10(cleanFPhone)) {
+      return { ok: false, status: 400, error: 'Invalid 10-digit startup contact mobile number.' };
+    }
+    startup.founders.mobile = `+91 ${cleanFPhone}`;
+    startup.founders.phone = `+91 ${cleanFPhone}`;
+  }
+
+  startup.updatedAt = new Date().toISOString();
+  const updated = await syncStartupToStorage(startup);
+  return { ok: true, status: 200, startup: updated, message: 'Startup profile saved.' };
+}
+
+async function getAllSupportTicketsRaw() {
+  const database = await connectDB();
+  if (!database) return memorySupportTickets.slice();
+  const docs = await database.collection('support_tickets').find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+  memorySupportTickets = docs;
+  return docs;
+}
+
+async function upsertSupportTicketDoc(ticketDoc) {
+  const copy = { ...ticketDoc };
+  delete copy._id;
+  const idx = memorySupportTickets.findIndex(t => t.id === copy.id);
+  if (idx !== -1) memorySupportTickets[idx] = copy;
+  else memorySupportTickets.unshift(copy);
+
+  const database = await connectDB();
+  if (database) {
+    await database.collection('support_tickets').updateOne({ id: copy.id }, { $set: copy }, { upsert: true });
+  }
+  return copy;
+}
+
+function sanitizeTicketForClient(t) {
+  if (!t || typeof t !== 'object') return t;
+  const copy = { ...t };
+  delete copy._id;
+  return copy;
+}
+
+async function listSupportTickets({ userRole, startupId, requestedStartupId = null }) {
+  const isAdmin = isAdminUserRole(userRole);
+  if (!isAdmin && requestedStartupId && startupId && requestedStartupId !== startupId) {
+    return { ok: false, status: 403, error: 'Access denied: You can only view support tickets for your own startup.' };
+  }
+  const allTickets = await getAllSupportTicketsRaw();
+  let scoped = allTickets;
+  if (!isAdmin) {
+    scoped = allTickets.filter(t => t.startupId === startupId);
+  } else if (requestedStartupId && requestedStartupId !== 'all') {
+    scoped = allTickets.filter(t => t.startupId === requestedStartupId);
+  }
+  scoped.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+  return { ok: true, status: 200, tickets: scoped.map(sanitizeTicketForClient) };
+}
+
+async function createSupportTicket({ userRole, startupId, submittedBy, submittedEmail, category, subject, description, screenshot }) {
+  if (!startupId && !isAdminUserRole(userRole)) {
+    return { ok: false, status: 403, error: 'Startup context required to raise a support ticket.' };
+  }
+  const cleanCategory = SUPPORT_TICKET_CATEGORIES.includes(category) ? category : 'Other';
+  const cleanSubject = sanitizeText(subject, 160);
+  const cleanDesc = sanitizeText(description, 2000);
+  if (cleanSubject.length < 3) {
+    return { ok: false, status: 400, error: 'Please enter a descriptive ticket subject (at least 3 characters).' };
+  }
+  if (cleanDesc.length < 15) {
+    return { ok: false, status: 400, error: 'Please provide ticket details of at least 15 characters.' };
+  }
+
+  let savedScreenshot = null;
+  if (screenshot && screenshot.dataUrl) {
+    const imgCheck = validateSafeImageDataUrl(screenshot.dataUrl, 1500 * 1024);
+    if (!imgCheck.ok) {
+      return { ok: false, status: 400, error: imgCheck.error };
+    }
+    savedScreenshot = {
+      name: sanitizeText(screenshot.name || 'screenshot.png', 100),
+      mimeType: imgCheck.mimeType,
+      sizeBytes: imgCheck.sizeBytes,
+      dataUrl: imgCheck.value
+    };
+  }
+
+  const startups = await getAllStartupsCombined();
+  const startup = startups.find(s => s.id === startupId);
+  const all = await getAllSupportTicketsRaw();
+  const num = 1001 + all.length;
+  const now = new Date().toISOString();
+  const ticketDoc = {
+    id: `TICK-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+    ticketNumber: `TICK-2026-${num}`,
+    startupId: startupId || 'STP-XYZ',
+    startupName: (startup && startup.name) || 'NEXUS Startup',
+    submittedBy: sanitizeText(submittedBy || 'Member', 120),
+    submittedEmail: submittedEmail ? normalizeEmail(submittedEmail) : '',
+    submittedRole: sanitizeText(userRole || 'startup', 40),
+    category: cleanCategory,
+    subject: cleanSubject,
+    description: cleanDesc,
+    screenshot: savedScreenshot,
+    hasAttachment: Boolean(savedScreenshot),
+    status: 'Open',
+    latestUpdate: 'Ticket submitted and queued for NEXUS HUB Support Desk.',
+    updatesHistory: [
+      { status: 'Open', note: 'Ticket submitted.', by: sanitizeText(submittedBy || 'Member', 120), timestamp: now }
+    ],
+    createdAt: now,
+    updatedAt: now,
+    resolvedAt: null
+  };
+
+  const saved = await upsertSupportTicketDoc(ticketDoc);
+  await createNotification({
+    type: 'support_ticket_created',
+    category: 'Support',
+    title: `Support Ticket ${saved.ticketNumber}`,
+    message: `${saved.startupName}: ${saved.subject} (${saved.category})`,
+    startupId: saved.startupId,
+    targetRole: 'admin',
+    resourceId: saved.ticketNumber,
+    targetTab: 'help'
+  });
+  await createNotification({
+    type: 'support_ticket_submitted',
+    category: 'Support',
+    title: `Ticket ${saved.ticketNumber} Received`,
+    message: `Your support request "${saved.subject}" (${saved.category}) is queued for NEXUS Support Desk.`,
+    startupId: saved.startupId,
+    recipientEmail: saved.submittedEmail || null,
+    targetRole: 'all',
+    resourceId: saved.ticketNumber,
+    targetTab: 'help',
+    dedupeKey: `ticket_new:${saved.id}`
+  }).catch(() => {});
+
+  let ticketEmailDelivery = null;
+  if (saved.submittedEmail && emailService.isValidEmail(saved.submittedEmail)) {
+    ticketEmailDelivery = await dispatchTransactionalEmail({
+      to: saved.submittedEmail,
+      templateKey: 'support_ticket_ack',
+      template: EmailTemplates.supportTicketUpdate({
+        ticketNumber: saved.ticketNumber,
+        subject: saved.subject,
+        category: saved.category,
+        status: saved.status,
+        note: saved.latestUpdate,
+        startupName: saved.startupName,
+        helpUrl: `${getPublicBaseUrl()}/help`
+      }),
+      idempotencyKey: `ticket_ack_email:${saved.id}`,
+      startupId: saved.startupId,
+      resourceId: saved.ticketNumber,
+      respectUserPreference: true
+    });
+  }
+
+  return { ok: true, status: 201, ticket: sanitizeTicketForClient(saved), emailDelivery: ticketEmailDelivery, message: `Support ticket ${saved.ticketNumber} submitted.` };
+}
+
+async function updateSupportTicketStatus({ ticketId, status, note, userRole, startupId, actorName }) {
+  const nextStatus = sanitizeText(status, 40);
+  if (!SUPPORT_TICKET_STATUSES.includes(nextStatus)) {
+    return { ok: false, status: 400, error: `Invalid ticket status "${nextStatus}". Allowed: ${SUPPORT_TICKET_STATUSES.join(', ')}.` };
+  }
+  const all = await getAllSupportTicketsRaw();
+  const ticket = all.find(t => t.id === ticketId || t.ticketNumber === ticketId);
+  if (!ticket) {
+    return { ok: false, status: 404, error: 'Support ticket not found.' };
+  }
+  const isAdmin = isAdminUserRole(userRole);
+  if (!isAdmin && ticket.startupId !== startupId) {
+    return { ok: false, status: 403, error: 'Access denied: You can only update support tickets belonging to your startup.' };
+  }
+  if (!isAdmin && nextStatus === 'In Progress') {
+    return { ok: false, status: 403, error: 'Access denied: Only support administrators can mark tickets as In Progress.' };
+  }
+
+  const now = new Date().toISOString();
+  const cleanNote = sanitizeText(note, 400) || `Status updated to ${nextStatus}.`;
+  ticket.status = nextStatus;
+  ticket.latestUpdate = cleanNote;
+  ticket.updatedAt = now;
+  if (nextStatus === 'Resolved' || nextStatus === 'Closed') {
+    ticket.resolvedAt = now;
+  }
+  if (!Array.isArray(ticket.updatesHistory)) ticket.updatesHistory = [];
+  ticket.updatesHistory.push({
+    status: nextStatus,
+    note: cleanNote,
+    by: sanitizeText(actorName || (isAdmin ? 'Support Admin' : 'Startup Member'), 120),
+    timestamp: now
+  });
+
+  const saved = await upsertSupportTicketDoc(ticket);
+  const resolvedType = (nextStatus === 'Resolved' || nextStatus === 'Closed') ? 'support_ticket_resolved' : 'support_ticket_updated';
+  await createNotification({
+    type: resolvedType,
+    category: 'Support',
+    title: `Support Ticket ${saved.ticketNumber} (${nextStatus})`,
+    message: `${cleanNote}`,
+    startupId: saved.startupId,
+    recipientEmail: saved.submittedEmail || null,
+    targetRole: 'all',
+    resourceId: saved.ticketNumber,
+    targetTab: 'help',
+    dedupeKey: `ticket_upd:${saved.id}:${nextStatus}:${cleanNote.slice(0, 40)}`,
+    dedupeWindowMs: 5 * 60 * 1000
+  }).catch(() => {});
+
+  let statusEmailDelivery = null;
+  if (saved.submittedEmail && emailService.isValidEmail(saved.submittedEmail)) {
+    statusEmailDelivery = await dispatchTransactionalEmail({
+      to: saved.submittedEmail,
+      templateKey: 'support_ticket_update',
+      template: EmailTemplates.supportTicketUpdate({
+        ticketNumber: saved.ticketNumber,
+        subject: saved.subject,
+        category: saved.category,
+        status: saved.status,
+        note: cleanNote,
+        startupName: saved.startupName,
+        helpUrl: `${getPublicBaseUrl()}/help`
+      }),
+      idempotencyKey: `ticket_upd_email:${saved.id}:${nextStatus}:${saved.updatesHistory.length}`,
+      startupId: saved.startupId,
+      resourceId: saved.ticketNumber,
+      respectUserPreference: true
+    });
+  }
+  return { ok: true, status: 200, ticket: sanitizeTicketForClient(saved), emailDelivery: statusEmailDelivery, message: `Ticket ${saved.ticketNumber} updated to ${nextStatus}.` };
+}
+
+const memoryIdempotencyStore = new Map();
+
+async function getIdempotentResult(key) {
+  const cleanKey = sanitizeText(key, 180);
+  if (!cleanKey) return null;
+  if (memoryIdempotencyStore.has(cleanKey)) return memoryIdempotencyStore.get(cleanKey);
+  const database = await connectDB();
+  if (database) {
+    const doc = await database.collection('idempotency_keys').findOne({ key: cleanKey }, { projection: { _id: 0 } });
+    if (doc && doc.payload) {
+      memoryIdempotencyStore.set(cleanKey, doc.payload);
+      return doc.payload;
+    }
+  }
+  return null;
+}
+
+async function saveIdempotentResult(key, payload) {
+  const cleanKey = sanitizeText(key, 180);
+  if (!cleanKey || !payload) return false;
+  memoryIdempotencyStore.set(cleanKey, payload);
+  const database = await connectDB();
+  if (database) {
+    await database.collection('idempotency_keys').updateOne(
+      { key: cleanKey },
+      { $set: { key: cleanKey, payload, createdAt: new Date() } },
+      { upsert: true }
+    );
+  }
+  return true;
+}
+
 module.exports = {
   connectDB,
   getStatus,
+  isProductionStrictMode,
+  getIdempotentResult,
+  saveIdempotentResult,
   TABLE_DEFINITIONS,
+  APPLICATION_STATUSES,
+  isAuthorizedApplicationReviewer,
+  signSessionToken,
+  verifySessionToken,
+  validateActiveSession,
+  requestPasswordRecovery,
+  resetPasswordWithRecoveryCode,
+  listVisitorsDb,
+  createVisitorDb,
+  updateVisitorStatusDb,
+  listStartupMembersDb,
+  inviteStartupMemberDb,
+  acceptStartupMemberInviteDb,
+  updateStartupMemberRoleDb,
+  removeStartupMemberDb,
+  saveApplicationDraft,
+  submitStartupApplication,
+  requestTrackingVerificationCode,
+  trackApplicantApplications,
+  respondToApplicationInfoRequest,
+  listApplicationsAdmin,
+  reviewApplicationAdmin,
+  verifySetupInvitation,
+  completeFounderAccountSetup,
+  authenticateFounder,
+  listMembershipPlans,
+  assignSubscriptionPlanAdmin,
+  getSubscriptionsForCaller,
+  activateSubscription,
+  listAvailableWorkspaces,
+  assignWorkspaceToStartupAdmin,
+  getOnboardingChecklist,
+  submitWorkspaceRequest,
+  updateStartupProfileFounder,
+  getUserSettingsProfile,
+  updateUserSettingsProfile,
+  changeUserPassword,
+  revokeUserSessions,
+  updateAccountRecovery,
+  updateNotificationPreferences,
+  updateStartupProfileByAuthorizedRole,
+  listSupportTickets,
+  createSupportTicket,
+  updateSupportTicketStatus,
+  createNotification,
+  listNotifications,
+  markNotificationsRead,
+  dismissNotifications,
+  canCallerAccessNotification,
+  onNotificationEvent,
+  generateUpcomingMeetingReminders,
+  checkLowCreditAndRenewalNotifications,
   seedAllCollections,
   getTableStats,
   getTableRecords,
@@ -4704,7 +9189,14 @@ module.exports = {
   computeInvoiceStatus,
   formatCurrencyINR,
   formatDateIST,
-  formatRelativeTimeIST
+  formatRelativeTimeIST,
+  emailService,
+  EmailTemplates,
+  dispatchTransactionalEmail,
+  getPublicBaseUrl,
+  authenticateAdmin,
+  verifyAdminRequestAuth,
+  signSessionToken
 };
 
 
