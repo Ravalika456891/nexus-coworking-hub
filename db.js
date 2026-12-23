@@ -1,5 +1,15 @@
 // MongoDB Connection & Data Layer
-require('dotenv').config();
+const isPreconfiguredIsolatedTestEnv =
+  process.env.NEXUS_TEST_MODE === 'memory' ||
+  (process.env.CI === 'true' && !process.env.MONGODB_URI) ||
+  (process.env.NODE_ENV === 'test' && !process.env.MONGODB_URI);
+if (!isPreconfiguredIsolatedTestEnv) {
+  try {
+    require('dotenv').config({ quiet: true });
+  } catch (e) {
+    require('dotenv').config();
+  }
+}
 const dns = require('dns');
 const path = require('path');
 const fs = require('fs');
@@ -51,9 +61,19 @@ const TABLE_DEFINITIONS = [
 ];
 
 let lastConnectAttempt = 0;
+let lastWarnAt = 0;
+let ciMemoryNoticeLogged = false;
 let connectPromise = null;
 let coreIndexesReady = false;
 const RETRY_BACKOFF_MS = (process.env.VERCEL || process.env.NODE_ENV === 'production') ? 5000 : 15000;
+
+function isIsolatedTestMode() {
+  return Boolean(
+    process.env.NEXUS_TEST_MODE === 'memory' ||
+    (process.env.CI === 'true' && !process.env.MONGODB_URI) ||
+    (process.env.NODE_ENV === 'test' && !process.env.MONGODB_URI)
+  );
+}
 
 function isProductionStrictMode() {
   const hasRealCluster = Boolean(process.env.MONGODB_URI && !String(process.env.MONGODB_URI).includes('127.0.0.1:27999'));
@@ -88,9 +108,30 @@ async function ensureCoreIndexes(database) {
 }
 
 async function connectDB() {
-  if (!MONGODB_URI || MONGODB_URI.includes('<db_username>')) {
-    lastError = 'MongoDB URI contains placeholder <db_username>. Please provide your database username.';
-    console.warn(`⚠️ [MongoDB] ${lastError}`);
+  if (isIsolatedTestMode()) {
+    lastError = 'Isolated CI/test memory mode active';
+    if (!ciMemoryNoticeLogged) {
+      ciMemoryNoticeLogged = true;
+      console.info('ℹ️ [MongoDB] Running in isolated in-memory test mode (external database disabled).');
+    }
+    return null;
+  }
+
+  if (!MONGODB_URI) {
+    lastError = 'MONGODB_URI is not configured; using local memory store.';
+    if (Date.now() - lastWarnAt > RETRY_BACKOFF_MS) {
+      lastWarnAt = Date.now();
+      console.warn(`⚠️ [MongoDB] ${lastError}`);
+    }
+    return null;
+  }
+
+  if (MONGODB_URI.includes('<db_username>')) {
+    lastError = 'MongoDB URI contains placeholder <db_username>. Please configure valid credentials in your environment.';
+    if (Date.now() - lastWarnAt > RETRY_BACKOFF_MS) {
+      lastWarnAt = Date.now();
+      console.warn(`⚠️ [MongoDB] ${lastError}`);
+    }
     return null;
   }
 
@@ -130,7 +171,7 @@ async function connectDB() {
       db = client.db(DB_NAME);
       isConnected = true;
       lastError = null;
-      ensureCoreIndexes(db);
+      await ensureCoreIndexes(db);
       console.log(`✅ [MongoDB] Connected successfully to database: ${DB_NAME}`);
       return db;
     } catch (err) {
@@ -144,6 +185,22 @@ async function connectDB() {
   })();
 
   return connectPromise;
+}
+
+async function closeDB() {
+  if (connectPromise) {
+    try { await connectPromise; } catch (e) {}
+  }
+  if (client) {
+    try {
+      await client.close(true);
+    } catch (e) {}
+  }
+  client = null;
+  db = null;
+  isConnected = false;
+  connectPromise = null;
+  coreIndexesReady = false;
 }
 
 function getStatus() {
@@ -9196,7 +9253,9 @@ module.exports = {
   getPublicBaseUrl,
   authenticateAdmin,
   verifyAdminRequestAuth,
-  signSessionToken
+  signSessionToken,
+  closeDB,
+  isIsolatedTestMode
 };
 
 

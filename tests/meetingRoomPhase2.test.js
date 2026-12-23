@@ -1,4 +1,8 @@
 // Automated Test Suite: NEXUS HUB – Phase 2: Advanced Meeting Room Calendar & Booking Experience
+if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('mongodb+srv://')) {
+  process.env.NEXUS_TEST_MODE = 'memory';
+  process.env.ALLOW_MEMORY_FALLBACK = 'true';
+}
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -365,16 +369,17 @@ async function runPhase2Tests() {
     }
     // Always restore original state
     await db.saveAppState(JSON.parse(backupJson));
+    await db.closeDB().catch(() => {});
   }
 
   console.log(`\n📊 Phase 2 Test Summary: ${passed} Passed, ${failed} Failed`);
   if (failed > 0) {
-    process.exit(1);
+    process.exitCode = 1;
   }
-  process.exit(0);
 }
 
-runPhase2Tests().catch(err => {
+runPhase2Tests().catch(async err => {
   console.error('Unhandled test error:', err);
-  process.exit(1);
+  await db.closeDB().catch(() => {});
+  process.exitCode = 1;
 });

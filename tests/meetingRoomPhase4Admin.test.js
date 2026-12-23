@@ -1,5 +1,9 @@
 // tests/meetingRoomPhase4Admin.test.js
 // Automated test suite for Phase 4: Administrative Controls & Advanced Analytics
+if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('mongodb+srv://')) {
+  process.env.NEXUS_TEST_MODE = 'memory';
+  process.env.ALLOW_MEMORY_FALLBACK = 'true';
+}
 
 const assert = require('assert');
 const db = require('../db');
@@ -279,15 +283,17 @@ async function runTests() {
     });
   });
 
+  await db.closeDB().catch(() => {});
+
   console.log('\n==================================================================');
   console.log(`📊 PHASE 4 TEST SUMMARY: ${passed} Passed | ${failed} Failed`);
   console.log('==================================================================\n');
 
-  if (failed > 0) process.exit(1);
-  process.exit(0);
+  if (failed > 0) process.exitCode = 1;
 }
 
-runTests().catch(err => {
+runTests().catch(async err => {
   console.error('Test execution error:', err);
-  process.exit(1);
+  await db.closeDB().catch(() => {});
+  process.exitCode = 1;
 });

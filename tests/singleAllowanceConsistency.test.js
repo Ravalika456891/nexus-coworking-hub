@@ -214,10 +214,14 @@ runTest('9. Organization settings: reads canonical address, contacts and hours',
   assert.ok(hub.hours.staffedSupport.includes('08:00 AM – 08:00 PM'), 'Staffed support must be 8 AM – 8 PM IST');
 });
 
+if (store && typeof store.stopCloudSync === 'function') {
+  store.stopCloudSync();
+}
+
 console.log('\n==================================================================');
 console.log(`📊 CONSISTENCY TEST RESULTS: ${passCount} Passed | ${failCount} Failed`);
 console.log('==================================================================\n');
 
 if (failCount > 0) {
-  process.exit(1);
+  process.exitCode = 1;
 }

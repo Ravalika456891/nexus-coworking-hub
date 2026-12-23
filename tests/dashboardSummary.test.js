@@ -1,4 +1,8 @@
 // Automated Test Suite: NEXUS HUB Admin Dashboard Single Source of Truth
+if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('mongodb+srv://')) {
+  process.env.NEXUS_TEST_MODE = 'memory';
+  process.env.ALLOW_MEMORY_FALLBACK = 'true';
+}
 const assert = require('assert');
 const db = require('../db');
 
@@ -240,14 +244,17 @@ async function runTests() {
     }
   });
 
+  await db.closeDB().catch(() => {});
+
   console.log('\n========================================');
   console.log(`Test Results: ${passed} Passed, ${failed} Failed`);
   console.log('========================================\n');
 
-  process.exit(failed > 0 ? 1 : 0);
+  if (failed > 0) process.exitCode = 1;
 }
 
-runTests().catch(err => {
+runTests().catch(async err => {
   console.error('Fatal test error:', err);
-  process.exit(1);
+  await db.closeDB().catch(() => {});
+  process.exitCode = 1;
 });

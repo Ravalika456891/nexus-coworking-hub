@@ -9,11 +9,16 @@
  * 4. Member API call can NEVER return another company's rows.
  */
 
+if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('mongodb+srv://')) {
+  process.env.NEXUS_TEST_MODE = 'memory';
+  process.env.ALLOW_MEMORY_FALLBACK = 'true';
+}
 const assert = require('assert');
 const http = require('http');
+const db = require('../db');
+const handler = require('../server');
 
-const PORT = 5173;
-const BASE_URL = `http://localhost:${PORT}`;
+let BASE_URL = process.env.TEST_BASE_URL || '';
 
 function postJson(url, body, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -80,18 +85,27 @@ function runTxTest(desc, fn) {
 }
 
 async function runAll() {
-  // Test 1: Concurrency Conflict / Double-Booking Guard
-  await runTxTest('1. Simultaneous bookings for the same room and time: exactly one succeeds (409 conflict guard)', async () => {
-    const slotReq = {
-      roomId: 'MR-01',
-      date: '2026-11-20',
-      startTime: '10:00',
-      endTime: '11:00',
-      attendees: 4,
-      title: 'Boardroom Concurrency Audit',
-      startupId: 'STP-XYZ',
-      startupName: 'XYZ Technologies'
-    };
+  let ephemeralServer = null;
+  if (!BASE_URL) {
+    await db.seedAllCollections(true);
+    ephemeralServer = http.createServer(handler);
+    await new Promise(resolve => ephemeralServer.listen(0, '127.0.0.1', resolve));
+    BASE_URL = `http://127.0.0.1:${ephemeralServer.address().port}`;
+  }
+  try {
+    const futureDate = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    // Test 1: Concurrency Conflict / Double-Booking Guard
+    await runTxTest('1. Simultaneous bookings for the same room and time: exactly one succeeds (409 conflict guard)', async () => {
+      const slotReq = {
+        roomId: 'MR-01',
+        date: futureDate,
+        startTime: '10:00',
+        endTime: '11:00',
+        attendees: 4,
+        title: 'Boardroom Concurrency Audit',
+        startupId: 'STP-XYZ',
+        startupName: 'XYZ Technologies'
+      };
 
     // First booking
     const res1 = await postJson(`${BASE_URL}/api/meeting-rooms/book`, slotReq);
@@ -158,16 +172,24 @@ async function runAll() {
     assert.strictEqual(hasForeignInv, false, 'Must NEVER return invoices of another company');
   });
 
+  } finally {
+    if (ephemeralServer) {
+      await new Promise(resolve => ephemeralServer.close(resolve));
+    }
+    await db.closeDB().catch(() => {});
+  }
+
   console.log('\n==================================================================');
   console.log(`📊 TRANSACTION TEST RESULTS: ${passCount} Passed | ${failCount} Failed`);
   console.log('==================================================================\n');
 
   if (failCount > 0) {
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-runAll().catch(err => {
+runAll().catch(async err => {
   console.error('Test error:', err);
-  process.exit(1);
+  await db.closeDB().catch(() => {});
+  process.exitCode = 1;
 });

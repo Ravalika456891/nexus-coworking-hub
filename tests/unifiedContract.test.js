@@ -21,11 +21,16 @@
  * ANY DIFFERENCE FAILS THE BUILD IMMEDIATELY.
  */
 
+if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('mongodb+srv://')) {
+  process.env.NEXUS_TEST_MODE = 'memory';
+  process.env.ALLOW_MEMORY_FALLBACK = 'true';
+}
 const assert = require('assert');
 const http = require('http');
+const db = require('../db');
+const handler = require('../server');
 
-const PORT = 5173;
-const BASE_URL = `http://localhost:${PORT}`;
+let BASE_URL = process.env.TEST_BASE_URL || '';
 
 function fetchJson(url, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -65,7 +70,15 @@ function runContractTest(desc, fn) {
 }
 
 async function runAll() {
-  // Test 1: GET /company/summary
+  let ephemeralServer = null;
+  if (!BASE_URL) {
+    await db.seedAllCollections(true);
+    ephemeralServer = http.createServer(handler);
+    await new Promise(resolve => ephemeralServer.listen(0, '127.0.0.1', resolve));
+    BASE_URL = `http://127.0.0.1:${ephemeralServer.address().port}`;
+  }
+  try {
+    // Test 1: GET /company/summary
   await runContractTest('1. GET /company/summary returns canonical 15h plan, 5h used, 6h reserved, 4h plan left, 10h topup left', async () => {
     const res = await fetchJson(`${BASE_URL}/company/summary?month=2026-11`, {
       'x-company-id': 'STP-XYZ',
@@ -154,16 +167,24 @@ async function runAll() {
     assert.strictEqual(res.body.companyId, 'STP-XYZ', 'Must be scoped to STP-XYZ');
   });
 
+  } finally {
+    if (ephemeralServer) {
+      await new Promise(resolve => ephemeralServer.close(resolve));
+    }
+    await db.closeDB().catch(() => {});
+  }
+
   console.log('\n==================================================================');
   console.log(`📊 CONTRACT TEST RESULTS: ${passCount} Passed | ${failCount} Failed`);
   console.log('==================================================================\n');
 
   if (failCount > 0) {
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-runAll().catch(err => {
+runAll().catch(async err => {
   console.error('Test error:', err);
-  process.exit(1);
+  await db.closeDB().catch(() => {});
+  process.exitCode = 1;
 });

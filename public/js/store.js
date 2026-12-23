@@ -8,6 +8,7 @@ class NexusStore {
     this.currentRole = 'admin'; // 'admin' | 'mentor' | 'founder'
     this.activeMentorId = 'MEN-05'; // Default mentor: John Smith
     this.activeFounderId = 'STP-XYZ'; // Default founder view: XYZ Technologies
+    this.authorizedStartups = [];
     this.listeners = [];
   }
 
@@ -40,6 +41,9 @@ class NexusStore {
           this.syncFromCloud();
         }
       }, 10000);
+      if (this._cloudSyncInterval && typeof this._cloudSyncInterval.unref === 'function') {
+        this._cloudSyncInterval.unref();
+      }
     }
   }
 
@@ -335,6 +339,7 @@ class NexusStore {
   addVisitor(data) {
     if (!this.state.visitors) this.state.visitors = [];
     const randSuffix = Math.floor(1000 + Math.random() * 9000);
+    const activeStartup = this.getActiveStartup ? this.getActiveStartup() : null;
     const newVisitor = {
       id: `VIS-${100 + this.state.visitors.length + 1}`,
       passNumber: `PASS-2026-${randSuffix}`,
@@ -343,9 +348,9 @@ class NexusStore {
       email: (data.email || '').trim(),
       company: (data.company || 'External Guest').trim(),
       purpose: data.purpose || 'Client Meeting',
-      hostName: data.hostName || 'Alex Morgan',
-      hostCompany: data.hostCompany || this.activeFounderId || 'STP-XYZ',
-      hostCompanyName: data.hostCompanyName || 'XYZ Technologies',
+      hostName: data.hostName || ((this.currentUser && this.currentUser.name) || 'Alex Morgan'),
+      hostCompany: data.hostCompany || data.startupId || this.activeFounderId || (activeStartup && activeStartup.id) || 'STP-XYZ',
+      hostCompanyName: data.hostCompanyName || (activeStartup && activeStartup.name) || 'XYZ Technologies',
       room: data.room || 'Boardroom Alpha',
       date: data.date || new Date().toISOString().split('T')[0],
       time: data.time || '10:00 AM',
@@ -369,7 +374,42 @@ class NexusStore {
     }
 
     this.save();
+    this.emitNotificationEvent('/api/visitors/event', {
+      action: 'invited',
+      visitorId: newVisitor.id,
+      passNumber: newVisitor.passNumber,
+      visitorName: newVisitor.name,
+      hostName: newVisitor.hostName,
+      startupId: newVisitor.hostCompany
+    });
     return newVisitor;
+  }
+
+  emitNotificationEvent(endpoint, body = {}) {
+    if (typeof fetch !== 'function') return;
+    try {
+      const role = this.normalizeRole ? this.normalizeRole(this.currentRole) : (this.currentRole || 'startup');
+      const activeStartup = this.getActiveStartup ? this.getActiveStartup() : null;
+      const startupId = body.startupId || (activeStartup && activeStartup.id) || this.activeFounderId || '';
+      const roleInfo = this.getCurrentRoleInfo ? this.getCurrentRoleInfo() : null;
+      const u = roleInfo && roleInfo.user;
+      let sess = null;
+      try { sess = JSON.parse((typeof sessionStorage !== 'undefined' && sessionStorage.getItem('nexus_auth_session')) || '{}'); } catch (e) {}
+      fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-role': role,
+          'x-company-id': startupId,
+          'x-user-id': (sess && sess.userId) || (u && u.id) || '',
+          'x-applicant-email': (sess && sess.email) || (u && u.email) || '',
+          'x-user-name': (u && u.name) || '',
+          ...(sess && sess.sessionId ? { 'x-session-id': sess.sessionId } : {}),
+          ...(sess && sess.sessionToken ? { 'x-session-token': sess.sessionToken } : {})
+        },
+        body: JSON.stringify({ ...body, startupId })
+      }).catch(() => {});
+    } catch (e) {}
   }
 
   updateVisitorStatus(id, newStatus) {
@@ -378,13 +418,28 @@ class NexusStore {
     if (v) {
       v.status = newStatus;
       const nowIso = new Date().toISOString();
+      let notifAction = 'approved';
       if (newStatus === 'Checked In') {
         v.checkInTime = nowIso;
+        notifAction = 'checked_in';
       } else if (newStatus === 'Completed' || newStatus === 'Checked Out') {
         v.status = 'Completed';
         v.checkOutTime = nowIso;
+        notifAction = 'checked_out';
+      } else if (newStatus === 'Rejected') {
+        notifAction = 'rejected';
+      } else if (newStatus === 'Cancelled') {
+        notifAction = 'cancelled';
       }
       this.save();
+      this.emitNotificationEvent('/api/visitors/event', {
+        action: notifAction,
+        visitorId: v.id,
+        passNumber: v.passNumber,
+        visitorName: v.name,
+        hostName: v.hostName,
+        startupId: v.hostCompany
+      });
       return v;
     }
     return null;
@@ -505,8 +560,11 @@ class NexusStore {
 
   async syncFromCloud() {
     try {
+      const roleHeader = this.normalizeRole ? this.normalizeRole(this.currentRole) : (this.currentRole || 'startup');
+      const companyHeader = this.activeFounderId || (this.state && this.state.activeStartupId) || 'STP-XYZ';
       const [
         stateRes,
+        directStartupsRes,
         startupsRes,
         workspacesRes,
         roomsRes,
@@ -517,25 +575,37 @@ class NexusStore {
         leadsRes
       ] = await Promise.all([
         fetch('/api/state').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=startups&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=workspaces&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=meeting_rooms&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=invoices&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=payments&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=milestones&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=inquiries&limit=200').then(r => r.json()).catch(() => null),
-        fetch('/api/database/table?name=leads&limit=200').then(r => r.json()).catch(() => null)
+        fetch('/api/startups', { headers: { 'x-user-role': roleHeader, 'x-company-id': companyHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=startups&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=workspaces&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=meeting_rooms&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=invoices&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=payments&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=milestones&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=inquiries&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null),
+        fetch('/api/database/table?name=leads&limit=200', { headers: { 'x-user-role': roleHeader } }).then(r => r.json()).catch(() => null)
       ]);
 
       let hasChange = false;
 
       // 1. Base App State
       if (stateRes && stateRes.ok && stateRes.state) {
+        const prevStartups = Array.isArray(this.state && this.state.startups) ? this.state.startups : [];
+        const recentIds = this._recentlyAddedStartupIds || new Set();
         this.state = { ...this.state, ...stateRes.state };
+        if (!Array.isArray(this.state.startups)) this.state.startups = [];
+        prevStartups.forEach(ps => {
+          if (ps && ps.id && recentIds.has(ps.id) && !this.state.startups.some(s => s.id === ps.id)) {
+            this.state.startups.unshift(ps);
+          }
+        });
         hasChange = true;
       }
 
       // 2. Startups & Community Members
+      if (directStartupsRes && Array.isArray(directStartupsRes.startups) && directStartupsRes.startups.length > 0) {
+        if (this.syncStartupsWithDatabase(directStartupsRes.startups)) hasChange = true;
+      }
       if (startupsRes && Array.isArray(startupsRes.records) && startupsRes.records.length > 0) {
         if (this.syncStartupsWithDatabase(startupsRes.records)) hasChange = true;
       }
@@ -897,7 +967,7 @@ class NexusStore {
         accentColor: '#06b6d4',
         description: 'Founder portal: Profile dossier, allocated Workspace, Room Bookings, Invoices, Online Payments, and Incubation Progress.',
         scopeSummary: 'Profile, Workspace, Bookings, Invoices, Payments, Incubation Progress',
-        allowedTabs: ['dashboard', 'meetingRooms', 'bookings', 'workspace', 'contact', 'members', 'billing', 'reports', 'settings', 'help', 'onboarding', 'payments', 'incubation', 'milestones'],
+        allowedTabs: ['dashboard', 'meetingRooms', 'bookings', 'workspace', 'contact', 'members', 'billing', 'reports', 'settings', 'help', 'payments'],
         features: [
           'Profile (Startup Dossier & Founder KYC)',
           'Workspace (My Allocated Desks / Cabin)',
@@ -956,6 +1026,11 @@ class NexusStore {
     if (role === 'employee' || role === 'member' || role === 'team_member') return 'startup_member';
     if (this.getRoles()[role]) return role;
     return 'super_admin';
+  }
+
+  isOperatorUser() {
+    const r = this.normalizeRole(this.currentRole);
+    return ['super_admin', 'incubator_admin', 'finance_admin', 'operator', 'admin', 'reception'].includes(r);
   }
 
   getCurrentRoleInfo() {
@@ -1054,6 +1129,13 @@ class NexusStore {
       return { success: false, message: `No registered startup found matching "${identifier}". Please check 10-digit mobile number or ID.` };
     }
 
+    if (found.accountSetupCompleted === false && !(found.verification && found.verification.verified)) {
+      return {
+        success: false,
+        message: `⏳ Account setup for ${found.name} is pending verification and onboarding completion by an Incubation Administrator.`
+      };
+    }
+
     this.setRole('startup', found.id);
     return { success: true, startup: found };
   }
@@ -1137,6 +1219,10 @@ class NexusStore {
 
     if (['settings', 'help', 'contact', 'leads', 'members', 'workspace'].includes(tabId)) {
       return true;
+    }
+
+    if (tabId === 'onboarding') {
+      return r === 'super_admin' || r === 'incubator_admin';
     }
 
     if (tabId === 'database') {
@@ -1225,6 +1311,25 @@ class NexusStore {
     this.addActivity('Security', `RBAC perspective switched to: ${roleInfo.name}.`, '🛡️');
     this.save();
     this.notify();
+  }
+
+  setAuthorizedStartups(list = []) {
+    this.authorizedStartups = Array.isArray(list) ? list : [];
+  }
+
+  getAuthorizedStartups() {
+    const r = this.normalizeRole(this.currentRole);
+    const all = this.getStartups();
+    if (['super_admin', 'incubator_admin', 'finance_admin'].includes(r)) {
+      return all;
+    }
+    if (Array.isArray(this.authorizedStartups) && this.authorizedStartups.length > 0) {
+      const ids = new Set(this.authorizedStartups.map(s => s.id));
+      const matched = all.filter(s => ids.has(s.id));
+      if (matched.length > 0) return matched;
+    }
+    const active = this.getActiveStartup();
+    return active ? [active] : [];
   }
 
   // --- Global Startup Context Switcher (Single Shared Source of Truth) ---
@@ -1353,6 +1458,14 @@ class NexusStore {
     if (startup.teamSize) startup.teamSize = members.length;
     this.save();
     this.notify();
+    this.emitNotificationEvent('/api/members/event', {
+      action: 'invited',
+      memberId: newMember.id,
+      memberName: newMember.name,
+      memberEmail: newMember.email,
+      newRole: newMember.role,
+      startupId: sId
+    });
     return { success: true, member: newMember };
   }
 
@@ -1367,6 +1480,14 @@ class NexusStore {
       member.isLeader = newRole.includes('Founder') || newRole.includes('CEO') || newRole.includes('Admin');
       this.save();
       this.notify();
+      this.emitNotificationEvent('/api/members/event', {
+        action: 'role_changed',
+        memberId: member.id,
+        memberName: member.name,
+        memberEmail: member.email,
+        newRole,
+        startupId: sId
+      });
       return { success: true, member };
     }
     return { success: false, message: 'Member not found' };
@@ -1377,10 +1498,20 @@ class NexusStore {
     const startup = this.getStartupById(sId);
     if (!startup || !Array.isArray(startup.teamMembers)) return { success: false };
 
+    const removed = startup.teamMembers.find(m => m.id === memberId);
     startup.teamMembers = startup.teamMembers.filter(m => m.id !== memberId);
     if (startup.teamSize) startup.teamSize = startup.teamMembers.length;
     this.save();
     this.notify();
+    if (removed) {
+      this.emitNotificationEvent('/api/members/event', {
+        action: 'removed',
+        memberId: removed.id,
+        memberName: removed.name,
+        memberEmail: removed.email,
+        startupId: sId
+      });
+    }
     return { success: true };
   }
 
@@ -1441,14 +1572,14 @@ class NexusStore {
         key: 'onboarding',
         icon: '🚀',
         description: 'Venture dossier, founder KYC, committee review, status pipeline',
-        access: { super_admin: true, incubator_admin: true, finance_admin: false, startup: true, mentor: false }
+        access: { super_admin: true, incubator_admin: true, finance_admin: false, startup: false, mentor: false }
       },
       {
         module: 'Workspace Floorplan & Desks',
         key: 'workspace',
         icon: '🏢',
         description: 'Interactive seat map, desk assignment, occupancy management',
-        access: { super_admin: true, incubator_admin: true, finance_admin: false, startup: true, mentor: false }
+        access: { super_admin: true, incubator_admin: true, finance_admin: false, startup: false, mentor: false }
       },
       {
         module: 'Meeting Rooms & Scheduler',
@@ -1517,25 +1648,29 @@ class NexusStore {
   }
 
   addStartup(data) {
+    if (!this.state) this.state = {};
+    if (!Array.isArray(this.state.startups)) this.state.startups = [];
+
     let maxNum = 0;
-    (this.state.startups || []).forEach(s => {
+    this.state.startups.forEach(s => {
       const match = String(s.id || '').match(/STP-(?:0)?(\d+)/i);
       if (match) {
         const num = parseInt(match[1], 10);
         if (!isNaN(num) && num > maxNum) maxNum = num;
       }
     });
-    const nextNum = Math.max(maxNum + 1, (this.state.startups ? this.state.startups.length + 1 : 1));
+    const nextNum = Math.max(maxNum + 1, this.state.startups.length + 1);
     const id = nextNum < 10 ? `STP-0${nextNum}` : `STP-${nextNum}`;
     const resolvedCategory = (data.category === 'Others' && data.otherCategory && data.otherCategory.trim())
       ? data.otherCategory.trim()
       : (data.category || data.sector || 'Others');
+    const startupName = (data.name && String(data.name).trim()) ? String(data.name).trim() : 'New Startup';
 
     const newStartup = {
       id,
-      slug: data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      slug: startupName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
       logoEmoji: data.logoEmoji || '🚀',
-      name: data.name,
+      name: startupName,
       category: resolvedCategory,
       sector: resolvedCategory,
       website: data.startupWebsite || data.website || '',
@@ -1616,19 +1751,22 @@ class NexusStore {
       usedMeetingHours: 0
     };
 
+    if (!this._recentlyAddedStartupIds) this._recentlyAddedStartupIds = new Set();
+    this._recentlyAddedStartupIds.add(newStartup.id);
+    setTimeout(() => {
+      if (this._recentlyAddedStartupIds) this._recentlyAddedStartupIds.delete(newStartup.id);
+    }, 60000);
+
     this.state.startups.unshift(newStartup);
     this.addActivity('Onboarding', `New startup registered: ${newStartup.name} (${newStartup.category}). Status: Applied.`, '🚀');
     this.save();
 
-    // Immediate direct sync to backend MongoDB database
+    // Immediate direct sync to backend MongoDB database via self-registration endpoint
     try {
-      fetch('/api/database/table/insert', {
+      fetch('/api/startups/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tableName: 'startups',
-          document: newStartup
-        })
+        body: JSON.stringify(newStartup)
       }).catch(err => console.warn('Direct startup backend sync:', err));
     } catch (e) {}
 
@@ -1677,6 +1815,8 @@ class NexusStore {
       if (startup.verification) startup.verification.verified = true;
     } else if (newStatus === 'Incubated') {
       startup.moveInDate = startup.moveInDate || new Date().toISOString().split('T')[0];
+      startup.accountSetupCompleted = true;
+      if (startup.verification) startup.verification.verified = true;
     } else if (newStatus === 'Completed') {
       startup.graduationDate = new Date().toISOString().split('T')[0];
       startup.stage = 'Graduated';
@@ -1722,6 +1862,7 @@ class NexusStore {
       const allVerified = startup.documents.every(d => d.status === 'Verified');
       if (allVerified && startup.verification) {
         startup.verification.verified = true;
+        startup.accountSetupCompleted = true;
         startup.verification.verifiedAt = new Date().toISOString().split('T')[0];
         startup.verification.verifiedBy = verifiedBy;
       }
@@ -3739,6 +3880,12 @@ class NexusStore {
 
     this.addActivity('Payments', `${invoice.startupName} settled #${invoice.id} (₹${amountSettled.toLocaleString('en-IN')}) via ${paymentMethod} [${gatewayMeta.gateway || 'Gateway'}].`, '💰');
     this.save();
+    this.emitNotificationEvent('/api/payments/event', {
+      status: 'succeeded',
+      invoiceId: invoice.id,
+      amount: amountSettled,
+      startupId: invoice.startupId
+    });
     return { success: true, payment: paymentRecord, invoice };
   }
 
@@ -3828,6 +3975,12 @@ class NexusStore {
       '🔸'
     );
     this.save();
+    this.emitNotificationEvent('/api/payments/event', {
+      status: 'succeeded',
+      invoiceId: invoice.id,
+      amount: actualPayAmount,
+      startupId: invoice.startupId
+    });
     return { success: true, payment: paymentRecord, invoice, remainingBalance, isFullyPaid: isNowFullyPaid };
   }
 
@@ -4749,6 +4902,13 @@ class NexusStore {
     });
     all.sort((a, b) => b.date > a.date ? 1 : -1);
     return { ok: true, total: all.length, page: 1, limit: 50, totalPages: 1, reservations: all.slice(0, 50) };
+  }
+
+  stopCloudSync() {
+    if (this._cloudSyncInterval) {
+      clearInterval(this._cloudSyncInterval);
+      this._cloudSyncInterval = null;
+    }
   }
 
   // --- Analytics from server ---

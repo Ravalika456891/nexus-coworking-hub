@@ -93,7 +93,13 @@ if (typeof db.onNotificationEvent === 'function') {
 }
 
 let watchDebounce = null;
-if (!process.env.VERCEL) {
+if (
+  require.main === module &&
+  !process.env.VERCEL &&
+  !process.env.CI &&
+  process.env.NODE_ENV !== 'test' &&
+  process.env.NEXUS_TEST_MODE !== 'memory'
+) {
   try {
     fs.watch(__dirname, { recursive: true }, (eventType, filename) => {
       if (!filename) return;
@@ -365,9 +371,26 @@ async function handleApi(req, res, parsedUrl) {
         return sendJson(res, 200, { ok: true, ...summary });
       } else {
         const appState = await db.getAppState();
-        const startup = (appState.startups || []).find(s => s.id === companyId) || { id: companyId, name: 'XYZ Technologies' };
+        const startup = (appState.startups || []).find(s => s.id === companyId) || { id: companyId, name: 'XYZ Technologies', teamSize: 6, includedMeetingHours: 15 };
         const allowance = creditService.getMonthlyAllowance(startup, appState.meetingRooms || [], summaryMonth, startup.topUps || []);
-        return sendJson(res, 200, { ok: true, companyId, allowance });
+        const spaces = (appState && Array.isArray(appState.spaces)) ? appState.spaces : ((appState && Array.isArray(appState.workspaces)) ? appState.workspaces : []);
+        const allocatedCode = (Array.isArray(startup.allocatedSeats) && startup.allocatedSeats[0]) || null;
+        const unit = spaces.find(sp => sp.assignedStartupId === companyId || sp.id === allocatedCode || sp.code === allocatedCode);
+        return sendJson(res, 200, {
+          ok: true,
+          companyId,
+          allowance,
+          plan: {
+            id: startup.planId || 'startup-plan',
+            name: startup.subscriptionPlan || startup.plan || 'Startup Plan',
+            monthlyHours: Number(allowance.planMonthlyHours || startup.includedMeetingHours || 15.0)
+          },
+          space: {
+            unitCode: (unit && (unit.code || unit.label)) || 'Cabin 103',
+            seats: Number((unit && unit.capacity) || startup.teamSize || 6)
+          },
+          teamSize: Number(startup.teamSize || 6)
+        });
       }
     }
 
@@ -413,7 +436,7 @@ async function handleApi(req, res, parsedUrl) {
         const analytics = await summaryService.getAnalytics(companyId, scopeRole);
         return sendJson(res, 200, { ok: true, ...analytics });
       }
-      return sendJson(res, 200, { ok: true, scope: scopeRole });
+      return sendJson(res, 200, { ok: true, scope: scopeRole, companyId });
     }
 
     // Startup Incubation Applications Lifecycle Endpoints
@@ -2241,7 +2264,7 @@ async function handler(req, res) {
 
 let currentServer = null;
 
-if (!process.env.VERCEL) {
+if (require.main === module && !process.env.VERCEL) {
   function startServer(portToTry) {
     const s = http.createServer(handler);
     s.on('error', (err) => {

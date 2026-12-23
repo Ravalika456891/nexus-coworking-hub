@@ -12,22 +12,34 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: read #This is required for actions/checkout
+      contents: read # This is required for actions/checkout
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Node.js version
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
           node-version: '24.x'
 
-      - name: npm install, build, and test
-        run: |
-          npm install
-          npm run build --if-present
-          npm run test --if-present
+      - name: Install dependencies
+        timeout-minutes: 5
+        run: npm ci || npm install
+
+      - name: Build production assets
+        timeout-minutes: 3
+        run: npm run build --if-present
+
+      - name: Run isolated CI tests
+        timeout-minutes: 5
+        env:
+          CI: 'true'
+          NODE_ENV: test
+          NEXUS_TEST_MODE: memory
+          ALLOW_MEMORY_FALLBACK: 'true'
+        run: npm run test:ci --if-present
 
       - name: Upload artifact for deployment job
         uses: actions/upload-artifact@v4
@@ -38,16 +50,17 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     needs: build
+    timeout-minutes: 10
     permissions:
-      id-token: write #This is required for requesting the JWT
-      contents: read #This is required for actions/checkout
+      id-token: write # This is required for requesting the JWT
+      contents: read # This is required for actions/checkout
 
     steps:
       - name: Download artifact from build job
         uses: actions/download-artifact@v4
         with:
           name: node-app
-      
+
       - name: Login to Azure
         uses: azure/login@v2
         with:
@@ -62,4 +75,3 @@ jobs:
           app-name: 'nexushub-staging'
           slot-name: 'Production'
           package: .
-          

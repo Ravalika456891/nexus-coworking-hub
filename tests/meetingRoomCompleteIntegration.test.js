@@ -14,6 +14,10 @@
  * 11. Frontend MeetingRoomsModule renders all 6 tabs cleanly without Meeting Title/Purpose inputs
  */
 
+if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('mongodb+srv://')) {
+  process.env.NEXUS_TEST_MODE = 'memory';
+  process.env.ALLOW_MEMORY_FALLBACK = 'true';
+}
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -596,12 +600,17 @@ async function runCompleteIntegrationTests() {
       }).catch(() => {});
     }
     await db.saveAppState(JSON.parse(backupJson));
+    await db.closeDB().catch(() => {});
   }
 
   console.log('\n==================================================================');
   console.log(`📊 TEST SUMMARY: ${passed} Passed | ${failed} Failed`);
   console.log('==================================================================');
-  process.exit(failed > 0 ? 1 : 0);
+  if (failed > 0) process.exitCode = 1;
 }
 
-runCompleteIntegrationTests();
+runCompleteIntegrationTests().catch(async err => {
+  console.error('Fatal test error:', err);
+  await db.closeDB().catch(() => {});
+  process.exitCode = 1;
+});
